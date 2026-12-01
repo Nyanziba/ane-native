@@ -997,66 +997,86 @@ void live_limit() {
 }
 } // namespace
 const char *descriptor_fixture() { return live_xml.empty() ? nullptr : live_xml.c_str(); }
-int main(int argc, char **argv) {
-    try {
-        char build[64]{};
-        size_t n = sizeof build;
-        check(sysctlbyname("kern.osversion", build, &n, nullptr, 0) == 0,
-              "cannot identify compiler build");
-        if (strcmp(build, "25G241")) {
-            puts("skipping: ANECompiler ABI checked only on 25G241");
-            return 77;
-        }
-        if (argc == 3 && !strcmp(argv[1], "--compile")) {
-            auto known = [&](const auto &modes) {
-                return std::find(modes.begin(), modes.end(), argv[2]) != modes.end();
-            };
-            check(known(spill_modes) || known(l2_modes) || known(plan_modes),
-                  "unknown compiler condition");
-            worker(argv[2]);
-            return 0;
-        }
-        if (argc == 2 && !strcmp(argv[1], "--live-limit")) {
-            live_limit();
-            return 0;
-        }
-        if (argc == 2 && !strcmp(argv[1], "--live-epilogue")) {
-            live_epilogue();
-            return 0;
-        }
-        if (argc == 2 && !strcmp(argv[1], "--live-alu")) {
-            live_alu();
-            return 0;
-        }
-        if (argc == 2 && (!strcmp(argv[1], "--live-spill") || !strcmp(argv[1], "--bench-spill") ||
-                          !strcmp(argv[1], "--meter-spill"))) {
-            bool meter = !strcmp(argv[1], "--meter-spill");
-            if (meter) {
-                int yes = 1;
-                check(!setsockopt(3, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes),
-                      "missing observer socket");
-            }
-            for (unsigned rows : {image_rows, strip_rows})
-                live_spill(rows, strcmp(argv[1], "--live-spill") != 0, meter);
-            return 0;
-        }
-        bool spill = argc == 2 && !strcmp(argv[1], "--spill");
-        bool plans = argc == 2 && !strcmp(argv[1], "--plans");
-        check(
-            argc == 1 || plans || spill,
-            "usage: ane_compiler_probe "
-            "[--plans|--spill|--live-spill|--bench-spill|--live-limit|--live-epilogue|--live-alu]");
-        char exe[4096];
-        uint32_t len = sizeof exe;
-        check(_NSGetExecutablePath(exe, &len) == 0, "resolve compiler probe executable");
-        auto self = fs::canonical(exe);
-        if (spill)
-            spill_plans(self);
-        else
-            compare(self, plans);
-        return 0;
-    } catch (const std::exception &e) {
-        fprintf(stderr, "compiler probe: %s\n", e.what());
-        return 1;
+namespace {
+fs::path executable_path() {
+    char exe[4096];
+    uint32_t len = sizeof exe;
+    check(_NSGetExecutablePath(exe, &len) == 0, "resolve compiler probe executable");
+    return fs::canonical(exe);
+}
+
+void spill_series(bool bench, bool meter = false) {
+    if (meter) {
+        int yes = 1;
+        check(!setsockopt(3, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes),
+              "missing observer socket");
     }
+    for (unsigned rows : {image_rows, strip_rows})
+        live_spill(rows, bench, meter);
+}
+
+struct experiment {
+    const char *name;
+    void (*run)();
+};
+const experiment experiments[] = {
+    {"l2-policy", [] { compare(executable_path(), false); }},
+    {"task-plans", [] { compare(executable_path(), true); }},
+    {"named-spill", [] { spill_plans(executable_path()); }},
+    {"live-limit", live_limit},
+    {"live-epilogue", live_epilogue},
+    {"live-alu", live_alu},
+    {"live-spill", [] { spill_series(false); }},
+    {"bench-spill", [] { spill_series(true); }},
+};
+
+bool verified_host() {
+    char chip[128]{}, build[64]{};
+    size_t nc = sizeof chip, nb = sizeof build;
+    check(!sysctlbyname("machdep.cpu.brand_string", chip, &nc, nullptr, 0) &&
+              !sysctlbyname("kern.osversion", build, &nb, nullptr, 0),
+          "cannot identify host");
+    if (!strcmp(chip, "Apple M4") && !strcmp(build, "25G241"))
+        return true;
+    printf("skipped: compiler baselines are for Apple M4 / 25G241; found %s / %s\n", chip, build);
+    return false;
+}
+} // namespace
+
+int main(int argc, char **argv) try {
+    // Private parent/worker protocol. Accept only fixtures defined in this binary.
+    if (argc == 3 && !strcmp(argv[1], "--compile")) {
+        auto known = [&](const auto &modes) {
+            return std::find(modes.begin(), modes.end(), argv[2]) != modes.end();
+        };
+        check(known(spill_modes) || known(l2_modes) || known(plan_modes),
+              "unknown compiler condition");
+        if (!verified_host())
+            return 77;
+        worker(argv[2]);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--meter-spill")) {
+        if (!verified_host())
+            return 77;
+        spill_series(true, true);
+        return 0;
+    }
+    for (const auto &experiment : experiments) {
+        if (argc != 2 || strcmp(argv[1], experiment.name))
+            continue;
+        if (!verified_host())
+            return 77;
+        experiment.run();
+        return 0;
+    }
+    const bool help = argc == 2 && !strcmp(argv[1], "--help");
+    FILE *out = help ? stdout : stderr;
+    fprintf(out, "usage: ane_compiler_plans <experiment>\n");
+    for (const auto &experiment : experiments)
+        fprintf(out, "  %s\n", experiment.name);
+    return help ? 0 : 2;
+} catch (const std::exception &error) {
+    fprintf(stderr, "compiler plans: %s\n", error.what());
+    return 1;
 }

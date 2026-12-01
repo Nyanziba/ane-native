@@ -4,33 +4,13 @@ A session owns one compiled model. Its selected function, called a *procedure*, 
 
 ## Open a MIL program
 
-Pass UTF-8 MIL text to `ane_open`, or construct `ane::session` with an `ane_program`. This C++ example opens a ReLU function and checks a negative input and a positive input:
+Pass UTF-8 MIL text to `ane_open`, or construct `ane::session` with an `ane_program`. The [C++ ReLU example](../examples/relu.cpp) defines its MIL in a `constexpr char mil[]` and opens the session without weights:
 
 ```cpp
-#include <ane/ane.hpp>
-#include <array>
-#include <cstdio>
-
-int main() try {
-    constexpr char mil[] = R"(program(1.3) {
-        func main<ios18>(tensor<fp16, [1,16,1,16]> x) {
-            tensor<fp16, [1,16,1,16]> y = relu(x=x)[name=string("clip")];
-        } -> (y);
-    })";
-    ane::session s(ane_program{mil, sizeof(mil) - 1, nullptr, 0});
-    std::array<float, 256> values{};
-    values[0] = -3;
-    values[1] = 2;
-    s.write(s.tensor_index(ANE_INPUT, "x"), values.data(), values.size());
-    s.evaluate();
-    s.read(0, values.data(), values.size());
-    std::printf("ReLU(-3, 2) = (%g, %g)\n", values[0], values[1]);
-    return !(values[0] == 0 && values[1] == 2);
-} catch (const ane::error &e) {
-    std::fprintf(stderr, "%s\n", e.what());
-    return 1;
-}
+ane::session session(ane_program{mil, sizeof(mil) - 1, nullptr, 0});
 ```
+
+The program has one named input, `x`, and one output. [Run the example](../README.md#run-a-single-relu-operation) to see how ReLU handles negative, zero, and positive inputs.
 
 For a weighted program, pass an array of `ane_weight` entries and set `weight_count`. Each entry supplies a basename, file bytes, and byte count. A weight named `kernel.bin` is referenced from MIL as `@model_path/weights/kernel.bin`. The program and weight buffers need remain valid only until open returns.
 

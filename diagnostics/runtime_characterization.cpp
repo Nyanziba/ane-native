@@ -112,118 +112,6 @@ void pair_test(bool bench) {
     }
     s.close();
 }
-void width_survey() {
-    for (int w : {31, 32, 33, 63, 64, 65, 127, 128, 129}) {
-        std::string ty = "tensor<fp16,[1,16,2," + std::to_string(w) + "]>";
-        auto mil = "program(1.3) { func main<ios18>(" + ty + " x) { " + ty +
-                   " y = relu(x=x)[name=string(\"stride_survey\")]; } -> (y); }";
-        ane_program p{mil.data(), mil.size(), nullptr, 0};
-        ane::session s(p);
-        auto a = s.info(ANE_INPUT, 0), b = s.info(ANE_OUTPUT, 0);
-        insist(a.width == size_t(w) && a.height == 2 && a.channels == 16 &&
-                   b.elements == a.elements,
-               "survey shape mismatch");
-        std::vector<uint16_t> x(a.elements), out(b.elements);
-        for (size_t i = 0; i < x.size(); i++)
-            x[i] = uint16_t((i % 7 ? 0 : 0x8000) | 0x3400 | (i % 1024));
-        s.write_f16(0, x.data(), x.size());
-        s.evaluate();
-        s.read_f16(0, out.data(), out.size());
-        for (size_t i = 0; i < x.size(); i++)
-            insist(out[i] == ((x[i] & 0x8000) ? 0 : x[i]), "survey reference mismatch");
-        printf("width %3d payload %3d input/output row %zu/%zu exact %zu\n", w, w * 2, a.row_bytes,
-               b.row_bytes, x.size());
-    }
-}
-void transport_test() {
-    const char *mil = R"(program(1.3) {
-func main<ios18>(tensor<fp32,[1,16,2,33]> x) {
- string half = const()[name=string("half"),val=string("fp16")];
- string full = const()[name=string("full"),val=string("fp32")];
- tensor<fp16,[1,16,2,33]> h = cast(x=x,dtype=half)[name=string("narrow")];
- tensor<fp16,[1,16,2,33]> v = relu(x=h)[name=string("clip")];
- tensor<fp32,[1,16,2,33]> y = cast(x=v,dtype=full)[name=string("widen")];
-} -> (y); })";
-    ane_program p{mil, strlen(mil), nullptr, 0};
-    ane::session s(p);
-    auto a = s.info(ANE_INPUT, 0), b = s.info(ANE_OUTPUT, 0);
-    insist(a.dtype == ANE_FP32 && b.dtype == ANE_FP32, "unexpected external dtype");
-    std::vector<float> x(a.elements), y(b.elements);
-    for (size_t i = 0; i < x.size(); i++)
-        x[i] = float(int(i % 233) - 106) / 19.0f;
-    s.write(0, x.data(), x.size());
-    s.evaluate();
-    s.read(0, y.data(), y.size());
-    size_t rounded = 0;
-    for (size_t i = 0; i < x.size(); i++) {
-        float ref = std::max(0.f, float(static_cast<_Float16>(x[i])));
-        insist(y[i] == ref, "fp32 transport mismatch");
-        if (ref > 0 && ref != x[i])
-            rounded++;
-    }
-    insist(rounded > 0, "test did not exercise fp16 rounding");
-    printf("fp32 transport %zu exact including %zu rounded; row bytes %zu/%zu\n", x.size(), rounded,
-           a.row_bytes, b.row_bytes);
-}
-// Two signed spatial taps and a separate, channel-dependent bias.
-// Apple's MILBlob storage_header and blob_metadata are 64 bytes each; the MIL offset
-// identifies metadata, not the first fp16 datum. Build synthetic bytes locally.
-void conv_test() {
-    const char *mil = R"(program(1.3) {
-func main<ios18>(tensor<fp16, [1,16,4,65]> x) {
- tensor<fp16,[16]> b = const()[name=string("b"),val=tensor<fp16,[16]>(BLOBFILE(path=string("@model_path/weights/kernel.bin"),offset=uint64(64)))];
- tensor<fp16,[16,16,2,2]> w = const()[name=string("w"),val=tensor<fp16,[16,16,2,2]>(BLOBFILE(path=string("@model_path/weights/kernel.bin"),offset=uint64(192)))];
- tensor<int32,[2]> st = const()[name=string("st"),val=tensor<int32,[2]>([1,1])];
- tensor<int32,[4]> pd = const()[name=string("pd"),val=tensor<int32,[4]>([0,0,0,0])];
- string pt = const()[name=string("pt"),val=string("valid")];
- int32 g = const()[name=string("g"),val=int32(1)];
- tensor<fp16,[1,16,3,64]> y = conv(x=x,weight=w,bias=b,strides=st,pad_type=pt,pad=pd,dilations=st,groups=g)[name=string("cross_layout")];
-} -> (y); })";
-    std::vector<unsigned char> blob(256 + 16 * 16 * 4 * 2, 0);
-    auto store = [&](size_t i, auto v) { memcpy(blob.data() + i, &v, sizeof v); };
-    store(0, uint32_t(2));
-    store(4, uint32_t(2));
-    auto record = [&](size_t m, uint64_t bytes) {
-        store(m, uint32_t(0xdeadbeef));
-        store(m + 4, uint32_t(1));
-        store(m + 8, bytes);
-        store(m + 16, uint64_t(m + 64));
-    };
-    record(64, 32);
-    record(192, blob.size() - 256);
-    auto tap = [&](size_t c, size_t i, size_t pos, uint16_t bits) {
-        store(256 + 2 * ((c * 16 + i) * 4 + pos), bits);
-    };
-    for (size_t c = 0; c < 16; c++) {
-        store(128 + c * 2, static_cast<_Float16>(int(c) - 8));
-        tap(c, (c + 1) % 16, 0, 0x3c00);
-        tap(c, (c + 5) % 16, 3, 0xbc00);
-    }
-    ane_weight weights{"kernel.bin", blob.data(), blob.size()};
-    ane_program p{mil, strlen(mil), &weights, 1};
-    ane::session s(p);
-    auto a = s.info(ANE_INPUT, 0), b = s.info(ANE_OUTPUT, 0);
-    insist(a.channels == 16 && a.height == 4 && a.width == 65 && b.channels == 16 &&
-               b.height == 3 && b.width == 64,
-           "wrong convolution shapes");
-    std::vector<float> x(a.elements), y(b.elements);
-    for (int k = 0; k < 4; k++) {
-        for (size_t i = 0; i < x.size(); i++)
-            x[i] = float(int((i * 71 + k * 47 + i * i) % 97) - 48);
-        s.write(0, x.data(), x.size());
-        s.evaluate();
-        s.read(0, y.data(), y.size());
-        for (size_t c = 0; c < 16; c++)
-            for (size_t h = 0; h < 3; h++)
-                for (size_t w = 0; w < 64; w++) {
-                    float ref = x[(((c + 1) % 16) * 4 + h) * 65 + w] -
-                                x[(((c + 5) % 16) * 4 + h + 1) * 65 + w + 1] + float(int(c) - 8);
-                    insist(y[(c * 3 + h) * 64 + w] == ref, "spatial/channel convolution mismatch");
-                }
-    }
-    printf("weighted conv: 12288 exact; input row/plane %zu/%zu -> output %zu/%zu bytes\n",
-           a.row_bytes, a.plane_bytes, b.row_bytes, b.plane_bytes);
-}
 // Two signed channel permutations with an observable activation quantizer between them.
 void quantized_test(bool bench) {
     auto open = [](bool quantized) {
@@ -335,82 +223,29 @@ void quantized_test(bool bench) {
                runs[0][47], runs[1][24], runs[1][47]);
     }
 }
-template <class F> void expect(ane_status code, F f) {
-    try {
-        f();
-    } catch (const ane::error &e) {
-        if (e.code != code)
-            throw;
-        return;
-    }
-    throw std::runtime_error("expected API failure did not occur");
-}
-void procedures_test(size_t width, bool bench) {
+void benchmark_link_handoff(size_t width) {
     auto shape = [](size_t w) { return "tensor<fp16,[1,16,2," + std::to_string(w) + "]>"; };
-    auto t = shape(width), u = shape(width + 1);
+    auto t = shape(width);
     auto mil =
         "program(1.3) { func main<ios18>(" + t + " sample) { " + t +
         " clipped = relu(x=sample)[name=string(\"clip\")]; } -> (clipped); func square<ios18>(" +
         t + " operand) { " + t +
         " squared = mul(x=operand,y=operand)[name=string(\"square\")]; } -> (squared); }";
-    auto join = "program(1.3) { func main<ios18>(" + u + " sample) { " + u +
-                " u = relu(x=sample)[name=string(\"other_width\")]; } -> (u); func mix<ios18>(" +
-                t + " left, " + t + " right) { " + t +
-                " delta = sub(x=left,y=right)[name=string(\"delta\")]; } -> (delta); }";
-    ane_program p{mil.data(), mil.size(), nullptr, 0}, other{join.data(), join.size(), nullptr, 0};
-    ane::session s(p), dest(other);
-    insist(s.procedure_count() == 2 && dest.procedure_count() == 2, "missing MIL function");
-    size_t clip = s.procedure_index("main"), square = s.procedure_index("square"),
-           mix = dest.procedure_index("mix");
-    for (size_t i = 0; i < s.procedure_count(); ++i) {
-        s.select_procedure(i);
-        auto &q = s.procedure_info(i);
-        printf("procedure %s id=%zu input=%s output=%s\n", q.name, q.id, s.info(ANE_INPUT, 0).name,
-               s.info(ANE_OUTPUT, 0).name);
-    }
+    ane::session s(ane_program{mil.data(), mil.size(), nullptr, 0});
+    const auto clip = s.procedure_index("main"), square = s.procedure_index("square");
     const size_t n = 16 * 2 * width;
     insist(s.info(ANE_OUTPUT, 0).elements == n, "unexpected procedure output size");
-    std::vector<float> x(n), y(n), host(n), clipped(n), squared(n);
+    std::vector<float> x(n), y(n), squared(n);
     std::vector<uint16_t> hop(n);
-    s.select_procedure(square);
-    expect(ANE_STATE, [&] { s.evaluate({s.output_to(clip, 0, 0)}); });
-    expect(ANE_ARGUMENT, [&] { s.evaluate({s.output_to(square, 0, 0)}); });
-    expect(ANE_ARGUMENT, [&] { s.select_procedure(s.procedure_count()); });
-    dest.select_procedure(mix);
-    size_t left = !strcmp(dest.info(ANE_INPUT, 0).name, "left") ? 0 : 1, right = 1 - left;
-    insist(!strcmp(dest.info(ANE_INPUT, left).name, "left") &&
-               !strcmp(dest.info(ANE_INPUT, right).name, "right"),
-           "missing mix inputs");
     std::vector<double> roundtrip, linked;
-    for (int k = 0; k < (bench ? 110 : 8); ++k) {
+    for (int k = 0; k < 110; ++k) {
         for (size_t i = 0; i < n; ++i) {
             x[i] = float(int((i * 17 + k * 11) % 25) - 12);
-            host[i] = float(int((i * 7 + k) % 13) - 6);
-            clipped[i] = std::max(0.f, x[i]);
-            squared[i] = clipped[i] * clipped[i];
+            const float positive = std::max(0.f, x[i]);
+            squared[i] = positive * positive;
         }
         s.select_procedure(clip);
         s.write(0, x.data(), n);
-        expect(ANE_STATE, [&] { dest.evaluate({s.output_to(clip, 0, left)}); });
-        s.evaluate();
-        // No host map of either intermediate between its production and consumption.
-        s.select_procedure(square);
-        s.evaluate({s.output_to(clip, 0, 0)});
-        dest.evaluate({s.output_to(square, 0, right), s.output_to(clip, 0, left)});
-        dest.read(0, y.data(), n);
-        for (size_t i = 0; i < n; ++i)
-            insist(y[i] == clipped[i] - squared[i], "unmapped intermediate mismatch");
-        s.select_procedure(clip);
-        s.read(0, y.data(), n);
-        insist(y == clipped, "procedure zero reference mismatch");
-        s.select_procedure(square);
-        // Ordinary and linked inputs are separate: using a link cannot clobber this input.
-        s.write(0, host.data(), n);
-        s.evaluate({s.output_to(clip, 0, 0)});
-        s.evaluate();
-        s.read(0, y.data(), n);
-        for (size_t i = 0; i < n; ++i)
-            insist(y[i] == host[i] * host[i], "local input changed after link");
         // Paired measurements: same producer output, alternating which path runs first.
         for (int pass = 0; pass < 2; ++pass) {
             bool direct = (k + pass) % 2;
@@ -427,36 +262,17 @@ void procedures_test(size_t width, bool bench) {
                 s.evaluate();
             }
             double t = us(begin);
-            if (bench && k >= 10)
+            if (k >= 10)
                 (direct ? linked : roundtrip).push_back(t);
             s.read(0, y.data(), n);
             insist(y == squared, "forwarded square mismatch");
         }
-        dest.select_procedure(dest.procedure_index("main"));
-        expect(ANE_LAYOUT, [&] { dest.evaluate({s.output_to(clip, 0, 0)}); });
-        dest.select_procedure(mix);
-        auto lhs = s.output_to(clip, 0, left), rhs = s.output_to(square, 0, right);
-        expect(ANE_ARGUMENT, [&] { dest.evaluate({lhs, lhs}); });
-        if (!k)
-            expect(ANE_STATE, [&] { dest.evaluate({lhs}); });
-        dest.write(right, host.data(), n);
-        dest.evaluate({rhs, lhs});
-        dest.read(0, y.data(), n);
-        for (size_t i = 0; i < n; ++i)
-            insist(y[i] == clipped[i] - squared[i], "two-source join mismatch");
-        dest.evaluate({lhs});
-        dest.read(0, y.data(), n);
-        for (size_t i = 0; i < n; ++i)
-            insist(y[i] == clipped[i] - host[i], "mixed host/surface join mismatch");
     }
-    if (bench) {
-        std::sort(roundtrip.begin(), roundtrip.end());
-        std::sort(linked.begin(), linked.end());
-        printf("width %zu dense %zu bytes: consumer including handoff (100 paired samples, us) "
-               "host staged p50 %.1f p95 %.1f; linked p50 %.1f p95 %.1f\n",
-               width, n * sizeof(uint16_t), roundtrip[49], roundtrip[94], linked[49], linked[94]);
-    }
-    puts("procedure-local inputs, linked outputs and cross-session joins matched CPU references");
+    std::sort(roundtrip.begin(), roundtrip.end());
+    std::sort(linked.begin(), linked.end());
+    printf("width %zu dense %zu bytes: consumer including handoff (100 paired samples, us) "
+           "host staged p50 %.1f p95 %.1f; linked p50 %.1f p95 %.1f\n",
+           width, n * sizeof(uint16_t), roundtrip[49], roundtrip[94], linked[49], linked[94]);
 }
 // Gradient of 1/2 ||XW - T||^2. The repeated Hadamard design gives X^t X = 32I,
 // so both the loss and every weight after each SGD step have closed-form oracles.
@@ -526,11 +342,6 @@ template <class T> struct cf_ref {
 };
 // No compiler invocation: ask the installed compiler how it renders a typed dictionary.
 void compiler_options_test() {
-    char build[64]{};
-    size_t size = sizeof build;
-    insist(sysctlbyname("kern.osversion", build, &size, nullptr, 0) == 0 &&
-               strcmp(build, "25G241") == 0,
-           "compiler option formatter ABI verified only on 25G241");
     void *lib = dlopen("/System/Library/PrivateFrameworks/ANECompiler.framework/ANECompiler",
                        RTLD_LOCAL | RTLD_NOW);
     insist(lib, "cannot load ANECompiler");
@@ -640,7 +451,7 @@ int64_t scalar_delta(CFDictionaryRef delta, const scalar_channel &key) {
     insist(value >= 0, "invalid ANE scalar delta");
     return value;
 }
-// Match the channel/spatial sizes, external casts and evaluation counts in sram_bench.m.
+// Sweep channel counts at a fixed spatial size; keep I/O casts and the evaluation count constant.
 // A basis input checks weight layout; the timed dense input uses all weights.
 void weight_sweep(bool traffic, bool control_only = false) {
     const scalar_channel rd[] = {
@@ -877,7 +688,7 @@ void spill_traffic() {
     char exe[4096];
     uint32_t len = sizeof exe;
     insist(!_NSGetExecutablePath(exe, &len), "cannot locate spill worker");
-    auto peer = std::filesystem::canonical(exe).parent_path() / "ane_compiler_probe";
+    auto peer = std::filesystem::canonical(exe).parent_path() / "ane_compiler_plans";
     int fd[2];
     insist(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd), "cannot create meter socket");
     fflush(nullptr);
@@ -1150,121 +961,88 @@ void accumulation_survey() {
         }
     }
 }
-void matrix_test(bool inspect) {
+void inspect_matmul_requests() {
     constexpr size_t m = 17, k = 32, n = 48;
     for (int tx : {0, 1})
         for (int ty : {0, 1}) {
             ane::session s(ane_matmul{m, n, k, tx, ty});
             auto a = s.tensor_index(ANE_INPUT, "lhs"), b = s.tensor_index(ANE_INPUT, "rhs");
-            std::vector<float> x(m * k), w(k * n), y(m * n);
-            auto snapshot = [&](size_t evals) {
-                if (inspect) {
-                    auto d = s.inspect_request();
-                    printf("after %zu evaluations: model mask %u stats object %d\n", evals,
-                           d.model_mask, d.has_stats_object);
-                }
+            std::vector<float> lhs(m * k), rhs(k * n, 1), result(m * n);
+            auto snapshot = [&](int evaluations) {
+                auto d = s.inspect_request();
+                printf("transpose %d/%d after %d evaluations: model mask %u stats object %d\n", tx,
+                       ty, evaluations, d.model_mask, d.has_stats_object);
             };
             snapshot(0);
-            for (size_t step = 0; step < 6; ++step) {
-                if (!step || step % 2 == 0) {
-                    for (size_t i = 0; i < x.size(); ++i)
-                        x[i] = float(int((i * 17 + i / 11 + step * 5) % 7) - 3);
-                    s.write(a, x.data(), x.size());
-                }
-                if (!step || step % 2 == 1) {
-                    for (size_t i = 0; i < w.size(); ++i)
-                        w[i] = float(int((i * 11 + i / 7 + step * 3) % 9) - 4);
-                    s.write(b, w.data(), w.size());
-                }
+            s.write(b, rhs.data(), rhs.size());
+            for (int step = 1; step <= 6; ++step) {
+                std::fill(lhs.begin(), lhs.end(), float(step));
+                s.write(a, lhs.data(), lhs.size());
                 s.evaluate();
-                snapshot(step + 1);
-                s.read(0, y.data(), y.size());
-                for (size_t r = 0; r < m; ++r)
-                    for (size_t c = 0; c < n; ++c) {
-                        int ref = 0;
-                        for (size_t p = 0; p < k; ++p)
-                            ref += int(tx ? x[p * m + r] : x[r * k + p]) *
-                                   int(ty ? w[c * k + p] : w[p * n + c]);
-                        insist(y[r * n + c] == ref, "dynamic matmul numerical mismatch");
-                    }
+                snapshot(step);
+                s.read(0, result.data(), result.size());
+                insist(std::all_of(result.begin(), result.end(),
+                                   [&](float v) { return v == float(k * step); }),
+                       "inspected matmul result mismatch");
             }
-            printf("op(lhs) %zux%zu op(rhs) %zux%zu transpose %d/%d: %zu exact\n", m, k, k, n, tx,
-                   ty, 6 * m * n);
         }
 }
+struct experiment {
+    const char *name;
+    void (*run)();
+};
+const experiment experiments[] = {
+    {"multi-io", [] { pair_test(false); }},
+    {"linear-training", linear_training_test},
+    {"quantized-convolution", [] { quantized_test(false); }},
+    {"accumulation", accumulation_survey},
+    {"graph-boundary", [] { graph_boundary_test(false); }},
+    {"weight-control", [] { weight_sweep(false, true); }},
+    {"inspect-matmul", inspect_matmul_requests},
+    {"compiler-options", compiler_options_test},
+    {"bench-io", [] { pair_test(true); }},
+    {"bench-links",
+     [] {
+         for (size_t w : {33, 1025, 4097})
+             benchmark_link_handoff(w);
+     }},
+    {"bench-matmul",
+     [] {
+         for (int n : {32, 128, 256})
+             matrix_benchmark(n);
+     }},
+    {"bench-quantized", [] { quantized_test(true); }},
+    {"weight-sweep", [] { weight_sweep(false); }},
+    {"weight-traffic", [] { weight_sweep(true); }},
+    {"graph-traffic", [] { graph_boundary_test(true); }},
+    {"spill-traffic", spill_traffic},
+    {"energy", energy_test},
+};
 } // namespace
-int main(int argc, char **argv) {
-    try {
-        if (argc == 2 &&
-            (std::string(argv[1]) == "--procedures" || std::string(argv[1]) == "--bench-links")) {
-            const bool bench = std::string(argv[1]) == "--bench-links";
-            procedures_test(33, bench);
-            if (bench) {
-                procedures_test(1025, true);
-                procedures_test(4097, true);
-            }
-            return 0;
+
+int main(int argc, char **argv) try {
+    for (const auto &experiment : experiments) {
+        if (argc != 2 || strcmp(argv[1], experiment.name))
+            continue;
+        char chip[128]{}, build[64]{};
+        size_t nc = sizeof chip, nb = sizeof build;
+        insist(!sysctlbyname("machdep.cpu.brand_string", chip, &nc, nullptr, 0) &&
+                   !sysctlbyname("kern.osversion", build, &nb, nullptr, 0),
+               "cannot identify host");
+        if (strcmp(chip, "Apple M4") || strcmp(build, "25G241")) {
+            printf("skipped: baselines are for Apple M4 / 25G241; found %s / %s\n", chip, build);
+            return 77;
         }
-        if (argc == 2 &&
-            (std::string(argv[1]) == "--matmul" || std::string(argv[1]) == "--inspect")) {
-            matrix_test(std::string(argv[1]) == "--inspect");
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--spill-traffic") {
-            spill_traffic();
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--accumulation") {
-            accumulation_survey();
-            return 0;
-        }
-        if (argc == 2 && (std::string(argv[1]) == "--graph-boundary" ||
-                          std::string(argv[1]) == "--traffic")) {
-            graph_boundary_test(std::string(argv[1]) == "--traffic");
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--compiler-options") {
-            compiler_options_test();
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--weight-control") {
-            weight_sweep(false, true);
-            return 0;
-        }
-        if (argc == 2 && (std::string(argv[1]) == "--weight-sweep" ||
-                          std::string(argv[1]) == "--weight-traffic")) {
-            weight_sweep(std::string(argv[1]) == "--weight-traffic");
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--energy") {
-            energy_test();
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--bench-matmul") {
-            for (int d : {32, 128, 256})
-                matrix_benchmark(d);
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--train-linear") {
-            linear_training_test();
-            return 0;
-        }
-        if (argc == 2 && (std::string(argv[1]) == "--quantized" ||
-                          std::string(argv[1]) == "--bench-quantized")) {
-            quantized_test(std::string(argv[1]) == "--bench-quantized");
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--survey") {
-            width_survey();
-            return 0;
-        }
-        transport_test();
-        conv_test();
-        pair_test(argc == 2 && std::string(argv[1]) == "--bench");
-        puts("CPU references matched");
+        experiment.run();
         return 0;
-    } catch (const std::exception &e) {
-        fprintf(stderr, "%s\n", e.what());
-        return 1;
     }
+    const bool help = argc == 2 && !strcmp(argv[1], "--help");
+    FILE *out = help ? stdout : stderr;
+    fprintf(out, "usage: ane_runtime_characterization <experiment>\n");
+    for (const auto &experiment : experiments)
+        fprintf(out, "  %s\n", experiment.name);
+    return help ? 0 : 2;
+} catch (const std::exception &error) {
+    fprintf(stderr, "runtime characterization: %s\n", error.what());
+    return 1;
 }

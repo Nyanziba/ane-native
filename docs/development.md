@@ -7,9 +7,9 @@ The `ane_native` target builds the C ABI from [`src/ane.cpp`](../src/ane.cpp). T
 | CMake setting | Standalone default | Effect |
 |---|---|---|
 | `BUILD_SHARED_LIBS` | Off | Build a dylib instead of a static archive. |
-| `ANE_BUILD_EXAMPLES` | On | Build both matrix examples. Defaults to off when included with `add_subdirectory`. |
+| `ANE_BUILD_EXAMPLES` | On | Build all [operator examples](README.md#run-individual-operators) in C and C++. Defaults to off when included with `add_subdirectory`. |
 | `BUILD_TESTING` | On | Register top-level SDK tests, including the examples when enabled. |
-| `ANE_BUILD_DIAGNOSTICS` | Off | Build and register the extended on-device checks in a top-level test build. |
+| `ANE_BUILD_DIAGNOSTICS` | Off | Build the compiler and runtime diagnostic tools and register their regression cases in a top-level test build. |
 
 To build just the library, turn off `BUILD_TESTING` and `ANE_BUILD_EXAMPLES`. Installation does not include test or example executables.
 
@@ -18,12 +18,32 @@ To build just the library, turn off `BUILD_TESTING` and `ANE_BUILD_EXAMPLES`. In
 Run these commands from the source directory on the target Mac:
 
 ```sh
-CC=/usr/bin/clang CXX=/usr/bin/clang++ cmake -S . -B build/check -DCMAKE_BUILD_TYPE=Release -DANE_BUILD_DIAGNOSTICS=ON
+CC=/usr/bin/clang CXX=/usr/bin/clang++ cmake -S . -B build/check -DCMAKE_BUILD_TYPE=Release
 cmake --build build/check
 ctest --test-dir build/check --output-on-failure
 ```
 
-The default suite checks the C session and both runnable examples. The extended suite also exercises multi-procedure programs, linked tensors, changing weights, and numerical results. Some extended tests skip OS builds they do not recognize. CTest serializes use of model staging within a test run; finish one build tree’s tests before starting another’s.
+To run one group, add the corresponding `-L` filter:
+
+| Filter | What it checks |
+|---|---|
+| `-L unit` | [Preflight](../tests/unit/preflight.c) validates MIL text and weight-file inputs without compiling a model or accessing the ANE. |
+| `-L integration` | The [C session lifecycle](../tests/integration/session.c), [tensor layout and transfers](../tests/integration/tensors.cpp), [procedure links](../tests/integration/procedures.cpp), and [matmul transpose and input reuse](../tests/integration/matmul.cpp) on the device. |
+| `-L smoke` | Each [operator example](README.md#run-individual-operators) runs as a standalone C or C++ application and checks its output. Requires `ANE_BUILD_EXAMPLES=ON`. |
+
+Each integration executable also runs directly, e.g. `./build/check/tests/ane_test_procedures`. CTest serializes on-device cases within a test run. Finish one build tree’s tests before starting another’s.
+
+## Run hardware and compiler diagnostics
+
+Use the separate diagnostic build to check observations specific to the base Apple M4 and macOS build `25G241`. A different chip or OS build is reported as **skipped** (exit code `77`), not as an SDK regression.
+
+```sh
+cmake -S . -B build/diagnostics -DCMAKE_BUILD_TYPE=Release -DANE_BUILD_DIAGNOSTICS=ON
+cmake --build build/diagnostics --target ane_compiler_plans ane_runtime_characterization
+ctest --test-dir build/diagnostics -L diagnostic --output-on-failure
+```
+
+[`ane_compiler_plans`](../diagnostics/compiler_plans.cpp) compares offline compiler output and checks selected live programs. Live cases submit the original MIL, never a compiled binary. [`ane_runtime_characterization`](../diagnostics/runtime_characterization.cpp) checks numerical behavior such as quantization and accumulation. Timing and system-wide energy or traffic measurements are manual modes; they are not pass criteria for the SDK. Run either tool with `--help` for the available experiments. For example, `./build/diagnostics/ane_runtime_characterization accumulation` runs only the accumulation check.
 
 ## Check the installed package
 
@@ -34,11 +54,10 @@ prefix="$PWD/build/check-prefix"
 cmake --install build/check --prefix "$prefix"
 CC=/usr/bin/clang cmake -S tests/consumer -B build/check-c -DANE_CLIENT_LANGUAGE=C -DCMAKE_PREFIX_PATH="$prefix"
 cmake --build build/check-c
-./build/check-c/installed_matmul
-./build/check-c/external_client
+ctest --test-dir build/check-c -L consumer --output-on-failure
 CXX=/usr/bin/clang++ cmake -S tests/consumer -B build/check-cpp -DANE_CLIENT_LANGUAGE=CXX -DCMAKE_PREFIX_PATH="$prefix"
 cmake --build build/check-cpp
-./build/check-cpp/installed_matmul
+ctest --test-dir build/check-cpp -L consumer --output-on-failure
 ```
 
 Repeat with separate build and install directories for static and shared libraries. For an instrumented build, use `-DCMAKE_BUILD_TYPE=Debug` and set both `CMAKE_C_FLAGS` and `CMAKE_CXX_FLAGS` to `-fsanitize=address,undefined -fno-omit-frame-pointer`. Run `ctest` on that build; if linking a separate application to its static archive, enable the same sanitizer flags in the application.

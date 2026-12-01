@@ -19,6 +19,23 @@ A x I = [1 2; 3 4]
 
 The [C++ example](examples/matmul.cpp) writes `A` once, multiplies by `B`, then replaces `B` with the identity matrix and evaluates again. For the same first product in C, run `./build/sdk/ane_matmul_c` ([source](examples/matmul.c)). Neither example requires a model file.
 
+## Run a single ReLU operation
+
+The ReLU example ([C](examples/relu.c), [C++](examples/relu.cpp)) defines one operation in MIL: `max(x, 0)` for each of four FP16 values. It needs no weights. After building as above, run either version:
+
+```sh
+./build/sdk/ane_relu_c
+./build/sdk/ane_relu_cpp
+```
+
+Each prints:
+
+```text
+ReLU([-2, -1, 0, 3]) = [0, 0, 0, 3]
+```
+
+For elementwise addition, reduction, and 2×2 max pooling, see [Run individual operators](docs/README.md#run-individual-operators) for the inputs, verified outputs, and both source versions.
+
 ## Use it in your project
 
 ```sh
