@@ -34,6 +34,32 @@ To run one group, add the corresponding `-L` filter:
 
 Each integration executable also runs directly, e.g. `./build/check/tests/ane_test_procedures`. CTest serializes on-device cases within a test run. Finish one build tree’s tests before starting another’s.
 
+## Check a release candidate
+
+Run this from a reviewed checkout on a physical Apple silicon Mac:
+
+```sh
+./release.sh --check
+```
+
+The script makes a fresh Release build, runs the unit, integration, and example tests, then installs the static SDK and builds and runs a separate application in each language against that installation. It compiles the benchmark harness without fetching models or measuring latency. A failure stops the check; success does not create a tag or publish a release.
+
+[Packaging CI](../.github/workflows/ci.yml) runs `./release.sh --check-package` on a GitHub-hosted arm64 macOS runner for pull requests and pushes to `main`. It builds the same targets, runs the preflight unit test, and links both installed consumers. A green CI run verifies packaging, not inference. Keep the physical Mac off the public repository’s runner list: [GitHub’s self-hosted runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners) explains why an untrusted pull request must not be able to schedule work there.
+
+## Publish a source release
+
+From the physical Mac, commit and push the reviewed changes to `main` first. Use the repository owner's Git credentials and point `origin` at `paoloanzn/ane-native`. With a clean checkout at the tip of `origin/main`, run:
+
+```sh
+./release.sh v0.1.0-alpha
+```
+
+The numeric part must match `project(VERSION)` in [`CMakeLists.txt`](../CMakeLists.txt). Use a suffix for a GitHub prerelease; omit it for a normal release. The script runs the [hardware checks](#check-a-release-candidate) against an archive of that exact commit. Only after they pass does it create an annotated tag recording the chip and macOS build and push **only that tag**. No GitHub runner is installed on the Mac; you can take it offline after the push.
+
+The [Release workflow](../.github/workflows/release.yml) accepts new version tags pushed by the repository owner. A GitHub-hosted Mac rechecks the version and package; a separate publish job verifies the annotated tag and uploads a source archive. The release notes include its SHA-256, a `FetchContent` example, the hardware recorded by the maintainer, and the benchmark report at that tag. While the repo is private, downloading the asset requires repository access.
+
+If the hardware tests fail, no tag is created. If pushing fails, inspect the retained local tag with `git show v0.1.0-alpha` before retrying the tag push. If hosted CI fails, the tag exists but no release is published. Rerun a transient failure in Actions; if the code needs a fix, use a new version or prerelease suffix rather than moving the tag.
+
 ## Benchmark one image classification
 
 On an Apple silicon Mac with macOS 15 or newer, Apple Command Line Tools, CMake and [uv](https://docs.astral.sh/uv/), run:

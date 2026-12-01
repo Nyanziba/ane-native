@@ -8,6 +8,7 @@ Start with the [first inference](../README.md#run-your-first-inference) to check
 | Open your own model, prepare tensors, or reuse results | [Sessions and tensors](api-guide.md) |
 | Diagnose a failed call | [Status and recovery](api-guide.md#status-and-recovery) |
 | Build the library, run tests, or check an installation | [Development](development.md) |
+| Check a candidate on a physical Mac or publish a version | [Release checks](development.md#check-a-release-candidate) · [Publish a source release](development.md#publish-a-source-release) |
 
 ## Run individual operators
 

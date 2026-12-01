@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'paoloanzn/ane-native' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.created && !github.event.deleted
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: verify
+    if: github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Package the hardware-verified commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="refs/tags/$GITHUB_REF_NAME"
+          test "$(git cat-file -t "$ref")" = tag
+          test "$(git rev-parse "$ref^{commit}")" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          device=$(git for-each-ref --format='%(trailers:key=Hardware-verified,valueonly)' "$ref")
+          test -n "$device"
+          archive="ane-native-$GITHUB_REF_NAME.tar.gz"
+          git archive --format=tar.gz --prefix="ane-native-$GITHUB_REF_NAME/" --output="$RUNNER_TEMP/$archive" HEAD
+          hash=$(sha256sum "$RUNNER_TEMP/$archive" | cut -d ' ' -f 1)
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$archive"
+          {
+            printf 'Hardware checked on %s. [Benchmark report at this tag](%s/%s/blob/%s/benchmarks/README.md).\n\n' "$device" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+            printf '%s\n' '```cmake' 'include(FetchContent)' 'FetchContent_Declare(ane_native' "    URL $url" "    URL_HASH SHA256=$hash" ')' 'FetchContent_MakeAvailable(ane_native)' 'target_link_libraries(my_app PRIVATE ane::ane_native)' '```'
+          } > "$RUNNER_TEMP/notes.md"
+      - name: Publish the source release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref="refs/tags/$GITHUB_REF_NAME"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object.sha')" = "$(git rev-parse "$ref")"
+          flags=()
+          if [[ $GITHUB_REF_NAME == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/ane-native-$GITHUB_REF_NAME.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes "${flags[@]}"
