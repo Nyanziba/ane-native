@@ -40,6 +40,10 @@ For a full trained classifier, see the [latest MobileNetV2 benchmark results](be
 
 ## Use it in your project
 
+Choose a version from [Releases](https://github.com/paoloanzn/ane-native/releases) and copy its `FetchContent` snippet into your `CMakeLists.txt` after you define your application target. Replace `my_app` with your target name. CMake verifies the source archive against the release’s SHA-256 and builds the SDK with your application. No separate installation is needed.
+
+If you prefer a local installation, build the SDK [as shown above](#run-your-first-inference), then install it:
+
 ```sh
 cmake --install build/sdk --prefix "$PWD/build/sdk-prefix"
 ```
