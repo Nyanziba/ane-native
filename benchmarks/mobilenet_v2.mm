@@ -29,9 +29,10 @@ void check(id value, NSError *error) {
     }
 }
 
+template<MLComputeUnits units>
 Predict core_ml(NSURL *url) {
     MLModelConfiguration *config = [MLModelConfiguration new];
-    config.computeUnits = MLComputeUnitsCPUOnly;
+    config.computeUnits = units;
     NSError *error = nil;
     MLModel *model = [MLModel modelWithContentsOfURL:url configuration:config error:&error];
     check(model, error);
@@ -93,7 +94,11 @@ struct Implementation {
     const char *name;
     Predict (*open)(NSURL *);
 };
-constexpr Implementation implementations[] = {{"Core ML CPU", core_ml}, {"ane-native", native}};
+constexpr Implementation implementations[] = {
+    {"Core ML CPU", core_ml<MLComputeUnitsCPUOnly>},
+    {"Core ML CPU + ANE", core_ml<MLComputeUnitsCPUAndNeuralEngine>},
+    {"ane-native", native},
+};
 struct Result {
     const char *name;
     Predict predict;
@@ -160,12 +165,12 @@ int benchmark(NSURL *url, const char *seed, int warmup, int measured) {
     bool ok = true;
     for (auto &r : results) {
         if (!r.error.empty()) {
-            printf("%-12s INVALID: %s\n", r.name, r.error.c_str());
+            printf("%-17s INVALID: %s\n", r.name, r.error.c_str());
             ok = false;
         } else {
             std::sort(r.ms.begin(), r.ms.end());
             double median = (r.ms[(r.ms.size() - 1) / 2] + r.ms[r.ms.size() / 2]) / 2;
-            printf("%-12s %.3f ms/image\n", r.name, median);
+            printf("%-17s %.3f ms/image\n", r.name, median);
         }
     }
     return ok ? 0 : 1;

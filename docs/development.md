@@ -71,7 +71,9 @@ On an Apple silicon Mac with macOS 15 or newer, Apple Command Line Tools, CMake 
 
 Each successful run replaces the [benchmark results](../benchmarks/README.md) with the terminal output and a command to replay the same inputs. Setup and failed runs leave the previous report intact.
 
-The [workload](../benchmarks/workload.py) draws distinct 224×224 crops and computes all 1,000 reference logits with the original FP32 PyTorch model. The two timed paths use the same FP16 MobileNetV2 export. Python prepares inputs and reference answers; it is not in the timing loop.
+The [workload](../benchmarks/workload.py) draws distinct 224×224 crops and computes all 1,000 reference logits with the original FP32 PyTorch model. Python prepares inputs and reference answers outside the timing loop.
+
+All three paths use the same FP16 MobileNetV2 export. **Core ML CPU** restricts Core ML to the CPU. **Core ML CPU + ANE** allows the CPU and Neural Engine but excludes the GPU (`MLComputeUnitsCPUAndNeuralEngine`); Core ML chooses where to run each operation, and the benchmark does not measure that placement. **ane-native** submits the graph directly to the Neural Engine.
 
 The [native harness](../benchmarks/mobilenet_v2.mm) loads each model once, discards three warm-up predictions, and rotates which implementation runs first. The clock starts with a normalized host tensor and stops when the scores have been copied to the caller's buffer. Each score must be finite and within 0.25 of its reference, the root-mean-square error must be at most 0.05, and the predicted class must be within 0.1 of the reference's best logit. A failed implementation prints `INVALID` instead of a time and the command exits nonzero. This is inference latency, not ImageNet accuracy, camera-to-screen latency, or energy consumption.
 
