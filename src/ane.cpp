@@ -561,56 +561,389 @@ ane_status ane_open(const ane_program *p, ane_session **out, ane_setup_times *t,
 }
 ane_status ane_open_matmul(const ane_matmul *d, ane_session **out, ane_setup_times *t,
                            ane_error *e) {
+    return ane_open_matmul_by_rows(d, d ? d->m : 0, out, t, e);
+}
+namespace {
+enum class graph_op { input, constant, matmul, add, mul, relu };
+struct graph_node {
+    graph_op op;
+    ane_shape shape;
+    std::string name;
+    size_t lhs = SIZE_MAX, rhs = SIZE_MAX, metadata = 0;
+    bool tx = false, ty = false, output = false;
+    size_t block_rows = 0;
+};
+size_t graph_elements(ane_shape s) {
+    require(s.channels && s.height && s.width && s.channels <= 4096 && s.height <= 4096 &&
+                s.width <= 4096 && s.channels * s.height * s.width <= max_bytes / 2,
+            ANE_ARGUMENT, "graph extents must be in 1..4096 and fit in a 256 MiB FP16 tensor");
+    return s.channels * s.height * s.width;
+}
+std::string graph_type(ane_shape s) {
+    return "tensor<fp16,[1," + std::to_string(s.channels) + "," + std::to_string(s.height) + "," +
+           std::to_string(s.width) + "]>";
+}
+} // namespace
+struct ane_graph {
+    std::vector<graph_node> nodes;
+    std::vector<uint8_t> blob;
+    uint32_t records = 0;
+    // Published only after successful lowering. Neither buffer changes once sealed.
+    std::string mil;
+    ane_weight weight{};
+
+    const graph_node &get(ane_value v) const {
+        require(v.owner == this && v.index < nodes.size(), ANE_ARGUMENT,
+                "expected a value from this graph");
+        return nodes[v.index];
+    }
+    void check_name(const char *s) const {
+        constexpr const char *letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        require(s && *s && strchr(letters, *s) && strnlen(s, 64) < 64 &&
+                    strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
+                        strlen(s) &&
+                    strncmp(s, "ane_", 4) != 0,
+                ANE_ARGUMENT,
+                "expected an ASCII identifier of 1..63 characters without ane_ prefix");
+        for (const auto &n : nodes)
+            require(n.name != s, ANE_ARGUMENT, "duplicate graph name");
+    }
+    size_t ports(ane_direction d) const {
+        return std::count_if(nodes.begin(), nodes.end(), [d](const graph_node &n) {
+            return d == ANE_INPUT ? n.op == graph_op::input : n.output;
+        });
+    }
+};
+namespace {
+void editable(ane_graph *g) {
+    require(g, ANE_ARGUMENT, "missing graph");
+    require(g->mil.empty(), ANE_STATE, "graph is sealed");
+}
+template <class F> ane_status append_value(ane_graph *g, ane_value *out, ane_error *e, F make) {
+    if (out)
+        *out = {};
+    return guard(e, [&] {
+        editable(g);
+        require(out, ANE_ARGUMENT, "missing graph value destination");
+        auto &nodes = g->nodes;
+        require(nodes.size() < 1024, ANE_ARGUMENT, "graph supports at most 1024 values");
+        // Reserve before make() can append a weight record. Moving the result cannot throw.
+        if (nodes.size() == nodes.capacity())
+            nodes.reserve(std::max(size_t(8), nodes.size() * 2));
+        auto name = "ane_v" + std::to_string(nodes.size());
+        nodes.push_back(make(std::move(name)));
+        *out = {g, nodes.size() - 1};
+    });
+}
+template <class T>
+ane_status graph_constant(ane_graph *g, ane_shape s, const T *v, size_t count, ane_value *out,
+                          ane_error *e) {
+    return append_value(g, out, e, [&](std::string name) {
+        require(v && graph_elements(s) == count, ANE_ARGUMENT, "constant element count mismatch");
+        auto &blob = g->blob;
+        const size_t meta = blob.empty() ? 64 : (blob.size() + 63) & ~size_t(63);
+        const size_t data_start = meta + 64, bytes = count * 2;
+        require(data_start <= max_bytes - bytes, ANE_ARGUMENT, "packed weights exceed 256 MiB");
+        blob.resize(data_start + bytes, 0);
+        auto field = [&](size_t offset, auto x) { memcpy(blob.data() + offset, &x, sizeof x); };
+        field(0, ++g->records);
+        field(4, uint32_t(2));
+        field(meta, uint32_t(0xdeadbeef));
+        field(meta + 4, uint32_t(1)); // FP16
+        field(meta + 8, uint64_t(bytes));
+        field(meta + 16, uint64_t(data_start));
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            memcpy(blob.data() + data_start, v, bytes);
+        } else {
+            for (size_t i = 0; i < count; ++i)
+                field(data_start + 2 * i, static_cast<_Float16>(v[i]));
+        }
+        return graph_node{graph_op::constant, s, std::move(name), SIZE_MAX, SIZE_MAX, meta};
+    });
+}
+ane_status elementwise(ane_graph *g, graph_op op, ane_value a, ane_value b, ane_value *out,
+                       ane_error *e) {
+    return append_value(g, out, e, [&](std::string name) {
+        auto x = g->get(a).shape, y = g->get(b).shape;
+        auto broadcast = [](const char *axis, size_t i, size_t j) {
+            if (i != j && i != 1 && j != 1)
+                throw failure(ANE_ARGUMENT, std::string("cannot broadcast ") + axis + ": " +
+                                                std::to_string(i) + " vs " + std::to_string(j));
+            return std::max(i, j);
+        };
+        ane_shape s{broadcast("channels", x.channels, y.channels),
+                    broadcast("height", x.height, y.height), broadcast("width", x.width, y.width)};
+        graph_elements(s);
+        return graph_node{op, s, std::move(name), a.index, b.index};
+    });
+}
+std::string matrix_mil(const graph_node &n, const graph_node &left, const std::string &right,
+                       const std::string &prefix) {
+    const size_t m = n.shape.height, k = n.tx ? left.shape.height : left.shape.width;
+    auto attr = [](const std::string &name) { return "[name=string(\"" + name + "\")];\n"; };
+    auto product = [&](const std::string &x, const std::string &y, size_t rows) {
+        return "    " + graph_type({1, rows, n.shape.width}) + " " + y + " = matmul(x=" + x +
+               ", y=" + right + ", transpose_x=ane_" + (n.tx ? "true" : "false") +
+               ", transpose_y=ane_" + (n.ty ? "true" : "false") + ")" + attr(y);
+    };
+    if (n.block_rows == m)
+        return product(left.name, n.name, m);
+    std::string sizes, strips, values, products;
+    const size_t blocks = 1 + (m - 1) / n.block_rows;
+    for (size_t i = 0; i < blocks; ++i) {
+        const size_t rows = std::min(n.block_rows, m - i * n.block_rows);
+        auto x = prefix + "x" + std::to_string(i), y = prefix + "y" + std::to_string(i);
+        const char *sep = i ? ", " : "";
+        sizes += sep + std::to_string(rows);
+        strips += sep + graph_type({1, n.tx ? k : rows, n.tx ? rows : k}) + " " + x;
+        values += sep + y;
+        products += product(x, y, rows);
+    }
+    auto constant = [&](const std::string &type, const std::string &name, const std::string &val) {
+        return "    " + type + " " + name + " = const()[name=string(\"" + name +
+               "\"), val=" + type + "(" + val + ")];\n";
+    };
+    auto axis = prefix + "axis", height = prefix + "height", sizes_id = prefix + "sizes";
+    return constant("int32", axis, n.tx ? "3" : "2") + constant("int32", height, "2") +
+           constant("tensor<int32,[" + std::to_string(blocks) + "]>", sizes_id, "[" + sizes + "]") +
+           "    " + strips + " = split(x=" + left.name + ", axis=" + axis +
+           ", split_sizes=" + sizes_id + ")" + attr(prefix + "split") + products + "    " +
+           graph_type(n.shape) + " " + n.name + " = concat(axis=" + height +
+           ", interleave=ane_false, values=(" + values + "))" + attr(n.name);
+}
+std::string graph_mil(const ane_graph &g) {
+    require(g.ports(ANE_INPUT) && g.ports(ANE_OUTPUT), ANE_ARGUMENT,
+            "graph needs at least one input and one computed output");
+    std::vector<bool> live(g.nodes.size());
+    std::string inputs, outputs, body;
+    for (size_t i = g.nodes.size(); i-- > 0;) {
+        const auto &n = g.nodes[i];
+        if (!live[i] && !n.output)
+            throw failure(ANE_ARGUMENT, "no path to a graph output: " + n.name);
+        if (n.lhs != SIZE_MAX)
+            live[n.lhs] = true;
+        if (n.rhs != SIZE_MAX)
+            live[n.rhs] = true;
+    }
+    size_t matrices = 0, port_bytes = 0;
+    for (const auto &n : g.nodes) {
+        if (n.op == graph_op::input || n.output) {
+            size_t bytes = graph_elements(n.shape) * 2;
+            require(bytes <= max_bytes - port_bytes, ANE_ARGUMENT, "graph I/O exceeds 256 MiB");
+            port_bytes += bytes;
+        }
+        auto type = graph_type(n.shape), decl = type + " " + n.name;
+        auto attr = "name=string(\"" + n.name + "\")";
+        if (n.op == graph_op::input) {
+            if (!inputs.empty())
+                inputs += ", ";
+            inputs += decl;
+            continue;
+        }
+        if (n.output) {
+            if (!outputs.empty())
+                outputs += ", ";
+            outputs += n.name;
+        }
+        if (n.op == graph_op::constant) {
+            body += "    " + decl + " = const()[" + attr + ", val=" + type +
+                    "(BLOBFILE(path=string(\"@model_path/weights/graph.bin\"),offset=uint64(" +
+                    std::to_string(n.metadata) + ")))];\n";
+            continue;
+        }
+        if (n.op == graph_op::matmul) {
+            if (!matrices) {
+                for (std::string flag : {"false", "true"})
+                    body += "    bool ane_" + flag + " = const()[name=string(\"ane_" + flag +
+                            "\"), val=bool(" + flag + ")];\n";
+            }
+            body += matrix_mil(n, g.nodes[n.lhs], g.nodes[n.rhs].name,
+                               "ane_m" + std::to_string(matrices++) + "_");
+            continue;
+        }
+        auto args = "x=" + g.nodes[n.lhs].name;
+        if (n.rhs != SIZE_MAX)
+            args += ", y=" + g.nodes[n.rhs].name;
+        const char *op = n.op == graph_op::add ? "add" : n.op == graph_op::mul ? "mul" : "relu";
+        body += "    " + decl + " = " + op + "(" + args + ")[" + attr + "];\n";
+    }
+    return "program(1.3) {\n  func main<ios18>(" + inputs + ") {\n" + body + "  } -> (" + outputs +
+           ");\n}\n";
+}
+} // namespace
+ane_status ane_graph_create(ane_graph **out, ane_error *e) {
+    if (out)
+        *out = nullptr;
+    return guard(e, [&] {
+        require(out, ANE_ARGUMENT, "missing graph destination");
+        *out = new ane_graph;
+    });
+}
+void ane_graph_destroy(ane_graph *g) {
+    delete g;
+}
+ane_status ane_graph_input(ane_graph *g, const char *name, ane_shape s, ane_value *out,
+                           ane_error *e) {
+    return append_value(g, out, e, [&](std::string) {
+        graph_elements(s);
+        g->check_name(name);
+        require(g->ports(ANE_INPUT) < 32, ANE_ARGUMENT, "graph supports at most 32 inputs");
+        return graph_node{graph_op::input, s, name};
+    });
+}
+ane_status ane_graph_constant(ane_graph *g, ane_shape s, const float *v, size_t n, ane_value *out,
+                              ane_error *e) {
+    return graph_constant(g, s, v, n, out, e);
+}
+ane_status ane_graph_constant_f16(ane_graph *g, ane_shape s, const uint16_t *v, size_t n,
+                                  ane_value *out, ane_error *e) {
+    return graph_constant(g, s, v, n, out, e);
+}
+static ane_status append_matmul(ane_graph *g, ane_value a, ane_value b, int tx, int ty,
+                                const size_t *partition, ane_value *out, ane_error *e) {
+    return append_value(g, out, e, [&](std::string name) {
+        auto x = g->get(a).shape, y = g->get(b).shape;
+        require((tx == 0 || tx == 1) && (ty == 0 || ty == 1), ANE_ARGUMENT,
+                "invalid transpose flag");
+        require(x.channels == 1 && y.channels == 1, ANE_ARGUMENT,
+                "matmul needs single-channel matrices");
+        auto m = tx ? x.width : x.height, k = tx ? x.height : x.width, n = ty ? y.height : y.width;
+        require(k == (ty ? y.width : y.height), ANE_ARGUMENT, "matmul inner dimensions differ");
+        require(m * n * k <= (1u << 28), ANE_ARGUMENT, "matmul exceeds 2^28 multiply-accumulates");
+        const size_t rows = partition ? *partition : m;
+        require(rows && rows <= m, ANE_ARGUMENT, "rows_per_block must be in 1..M");
+        require(1 + (m - 1) / rows <= 32, ANE_ARGUMENT, "matmul supports at most 32 row blocks");
+        return graph_node{graph_op::matmul, {1, m, n}, std::move(name), a.index, b.index, 0,
+                          bool(tx),         bool(ty),  false,           rows};
+    });
+}
+ane_status ane_graph_matmul(ane_graph *g, ane_value a, ane_value b, int tx, int ty, ane_value *out,
+                            ane_error *e) {
+    return append_matmul(g, a, b, tx, ty, nullptr, out, e);
+}
+ane_status ane_graph_matmul_by_rows(ane_graph *g, ane_value a, ane_value b, size_t rows, int tx,
+                                    int ty, ane_value *out, ane_error *e) {
+    return append_matmul(g, a, b, tx, ty, &rows, out, e);
+}
+ane_status ane_graph_add(ane_graph *g, ane_value a, ane_value b, ane_value *out, ane_error *e) {
+    return elementwise(g, graph_op::add, a, b, out, e);
+}
+ane_status ane_graph_mul(ane_graph *g, ane_value a, ane_value b, ane_value *out, ane_error *e) {
+    return elementwise(g, graph_op::mul, a, b, out, e);
+}
+ane_status ane_graph_relu(ane_graph *g, ane_value x, ane_value *out, ane_error *e) {
+    return append_value(g, out, e, [&](std::string name) {
+        return graph_node{graph_op::relu, g->get(x).shape, std::move(name), x.index};
+    });
+}
+ane_status ane_graph_shape(const ane_graph *g, ane_value v, ane_shape *out, ane_error *e) {
+    if (out)
+        *out = {};
+    return guard(e, [&] {
+        require(g && out, ANE_ARGUMENT, "missing graph or shape destination");
+        *out = g->get(v).shape;
+    });
+}
+ane_status ane_graph_output(ane_graph *g, const char *name, ane_value v, ane_error *e) {
+    return guard(e, [&] {
+        editable(g);
+        const auto &n = g->get(v);
+        require(!n.output && n.op != graph_op::input && n.op != graph_op::constant, ANE_ARGUMENT,
+                "export a computed value once, not an input or a constant");
+        g->check_name(name);
+        require(g->ports(ANE_OUTPUT) < 32, ANE_ARGUMENT, "graph supports at most 32 outputs");
+        g->nodes[v.index].name = name;
+        g->nodes[v.index].output = true;
+    });
+}
+ane_status ane_graph_build(ane_graph *g, ane_program *out, ane_error *e) {
+    if (out)
+        *out = {};
+    return guard(e, [&] {
+        require(g && out, ANE_ARGUMENT, "missing graph or program destination");
+        if (g->mil.empty()) {
+            g->mil = graph_mil(*g);
+            if (g->records)
+                g->weight = {"graph.bin", g->blob.data(), g->blob.size()};
+        }
+        *out = {g->mil.c_str(), g->mil.size(), g->records ? &g->weight : nullptr,
+                size_t(g->records != 0)};
+    });
+}
+static ane_status open_graph(ane_graph *g, ane_session **out, ane_setup_times *t, ane_error *e,
+                             bool use_declared_names) {
     if (out)
         *out = nullptr;
     if (t)
         *t = {};
     return guard(e, [&] {
-        require(d && out && d->m && d->k && d->n && d->m <= 4096 && d->k <= 4096 && d->n <= 4096 &&
-                    d->m * d->n * d->k <= (1u << 28) &&
-                    (d->transpose_lhs == 0 || d->transpose_lhs == 1) &&
-                    (d->transpose_rhs == 0 || d->transpose_rhs == 1),
-                ANE_ARGUMENT, "invalid matrix dimensions, operation count or transpose flag");
-        size_t m = d->m, n = d->n, k = d->k;
-        auto ty = [](size_t h, size_t w) {
-            return "tensor<fp16,[1,1," + std::to_string(h) + "," + std::to_string(w) + "]>";
-        };
-        auto left = d->transpose_lhs ? ty(k, m) : ty(m, k);
-        auto right = d->transpose_rhs ? ty(n, k) : ty(k, n);
-        auto mil = "program(1.3) { func main<ios18>(" + left + " lhs, " + right +
-                   " rhs) { "
-                   "bool tx = const()[name=string(\"tx\"),val=bool(" +
-                   (d->transpose_lhs ? "true" : "false") +
-                   ")]; "
-                   "bool ty = const()[name=string(\"ty\"),val=bool(" +
-                   (d->transpose_rhs ? "true" : "false") + ")]; " + ty(m, n) +
-                   " product = "
-                   "matmul(x=lhs,y=rhs,transpose_x=tx,transpose_y=ty)[name=string(\"product\")]; } "
-                   "-> (product); }";
-        ane_program p{mil.data(), mil.size(), nullptr, 0};
+        require(out, ANE_ARGUMENT, "missing session destination");
+        ane_program program{};
         ane_error detail{};
+        auto status = ane_graph_build(g, &program, &detail);
+        if (status != ANE_OK)
+            throw failure(status, detail.message);
         ane_session *raw = nullptr;
-        auto status = ane_open(&p, &raw, t, &detail);
+        status = ane_open(&program, &raw, t, &detail);
         if (status != ANE_OK)
             throw failure(status, detail.message);
         auto close = [](ane_session *s) { ane_close(s, nullptr); };
         std::unique_ptr<ane_session, decltype(close)> session(raw, close);
-        auto matches = [](const ane_tensor *v, size_t rows, size_t cols) {
-            return v && v->dtype == ANE_FP16 && v->channels == 1 && v->height == rows &&
-                   v->width == cols;
-        };
-        bool lhs = false, rhs = false;
-        for (size_t i = 0; i < ane_count(raw, ANE_INPUT); ++i) {
-            const auto *v = ane_info(raw, ANE_INPUT, i);
-            if (!strcmp(v->name, "lhs"))
-                lhs = matches(v, d->transpose_lhs ? k : m, d->transpose_lhs ? m : k);
-            if (!strcmp(v->name, "rhs"))
-                rhs = matches(v, d->transpose_rhs ? n : k, d->transpose_rhs ? k : n);
+        for (auto d : {ANE_INPUT, ANE_OUTPUT}) {
+            require(ane_count(raw, d) == g->ports(d), ANE_LAYOUT,
+                    "compiled graph port count changed");
+            for (const auto &n : g->nodes) {
+                if (!(d == ANE_INPUT ? n.op == graph_op::input : n.output))
+                    continue;
+                // The framework can decorate an output's symbol, e.g. scores@output. Bind
+                // the declared port only on an unambiguous exact match, never by position.
+                auto &slots = d == ANE_INPUT ? raw->current().ins : raw->current().outs;
+                const std::string decorated = n.name + (d == ANE_INPUT ? "@input" : "@output");
+                ane_tensor *match = nullptr;
+                for (auto &slot : slots) {
+                    auto &v = slot->t;
+                    if (n.name != v.name && decorated != v.name)
+                        continue;
+                    require(!match, ANE_LAYOUT, "ambiguous compiled graph port");
+                    match = &v;
+                }
+                if (!match || match->dtype != ANE_FP16 || match->channels != n.shape.channels ||
+                    match->height != n.shape.height || match->width != n.shape.width)
+                    throw failure(ANE_LAYOUT, "compiled graph port missing or reshaped: " + n.name);
+                if (use_declared_names)
+                    memcpy(match->name, n.name.c_str(), n.name.size() + 1);
+            }
         }
-        require(ane_count(raw, ANE_INPUT) == 2 && lhs && rhs && ane_count(raw, ANE_OUTPUT) == 1 &&
-                    matches(ane_info(raw, ANE_OUTPUT, 0), m, n),
-                ANE_LAYOUT, "unexpected compiled matrix interface");
         *out = session.release();
+    });
+}
+ane_status ane_graph_open(ane_graph *g, ane_session **out, ane_setup_times *t, ane_error *e) {
+    return open_graph(g, out, t, e, true);
+}
+ane_status ane_open_matmul_by_rows(const ane_matmul *d, size_t rows, ane_session **out,
+                                   ane_setup_times *t, ane_error *e) {
+    if (out)
+        *out = nullptr;
+    if (t)
+        *t = {};
+    return guard(e, [&] {
+        require(d && out, ANE_ARGUMENT, "missing matmul descriptor or session destination");
+        ane_graph g;
+        ane_value a, b, y;
+        ane_error detail{};
+        auto check = [&](ane_status status) {
+            if (status != ANE_OK)
+                throw failure(status, detail.message);
+        };
+        auto lhs = ane_shape{1, d->transpose_lhs ? d->k : d->m, d->transpose_lhs ? d->m : d->k};
+        auto rhs = ane_shape{1, d->transpose_rhs ? d->n : d->k, d->transpose_rhs ? d->k : d->n};
+        check(ane_graph_input(&g, "lhs", lhs, &a, &detail));
+        check(ane_graph_input(&g, "rhs", rhs, &b, &detail));
+        check(ane_graph_matmul_by_rows(&g, a, b, rows, d->transpose_lhs, d->transpose_rhs, &y,
+                                       &detail));
+        check(ane_graph_output(&g, "product", y, &detail));
+        // Preserve the original convenience API's framework-reported port names.
+        check(open_graph(&g, out, t, &detail, false));
     });
 }
 size_t ane_procedure_count(const ane_session *s) { return s ? s->procedures.size() : 0; }

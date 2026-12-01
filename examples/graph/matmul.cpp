@@ -4,7 +4,8 @@
 
 int main() try {
     using matrix = std::array<float, 4>;
-    ane::session session(ane_matmul{2, 2, 2, 0, 0});
+    // Two one-row products in the graph; the caller still reads one 2×2 matrix.
+    auto session = ane::session::matmul_by_rows(ane_matmul{2, 2, 2, 0, 0}, 1);
     const auto lhs = session.tensor_index(ANE_INPUT, "lhs");
     const auto rhs = session.tensor_index(ANE_INPUT, "rhs");
     const matrix a{1, 2, 3, 4};

@@ -28,8 +28,8 @@ To run one group, add the corresponding `-L` filter:
 
 | Filter | What it checks |
 |---|---|
-| `-L unit` | [Preflight](../tests/unit/preflight.c) validates MIL text and weight-file inputs without compiling a model or accessing the ANE. |
-| `-L integration` | The [C session lifecycle](../tests/integration/session.c), [tensor layout and transfers](../tests/integration/tensors.cpp), [procedure links](../tests/integration/procedures.cpp), and [matmul transpose and input reuse](../tests/integration/matmul.cpp) on the device. |
+| `-L unit` | [Preflight and graph construction](../tests/unit/preflight.c) check MIL text, weight records, shape errors, and builder lifetimes without accessing the ANE. |
+| `-L integration` | The [C session lifecycle](../tests/integration/session.c), [tensor layout and transfers](../tests/integration/tensors.cpp), [procedure links](../tests/integration/procedures.cpp), and [matmul and composed graphs](../tests/integration/matmul.cpp) on the device. `integration.graph` checks weighted and row-partitioned graphs, named intermediate outputs, transposes, and broadcasting against CPU results. |
 | `-L smoke` | Each [operator example](README.md#run-individual-operators) runs as a standalone C or C++ application and checks its output. Requires `ANE_BUILD_EXAMPLES=ON`. |
 
 Each integration executable also runs directly, e.g. `./build/check/tests/ane_test_procedures`. CTest serializes on-device cases within a test run. Finish one build tree’s tests before starting another’s.
@@ -44,7 +44,7 @@ Run this from a reviewed checkout on a physical Apple silicon Mac:
 
 The script makes a fresh Release build, runs the unit, integration, and example tests, then installs the static SDK and builds and runs a separate application in each language against that installation. It compiles the benchmark harness without fetching models or measuring latency. A failure stops the check; success does not create a tag or publish a release.
 
-[Packaging CI](../.github/workflows/ci.yml) runs `./release.sh --check-package` on a GitHub-hosted arm64 macOS runner for pull requests and pushes to `main`. It builds the same targets, runs the preflight unit test, and links both installed consumers. A green CI run verifies packaging, not inference. Keep the physical Mac off the public repository’s runner list: [GitHub’s self-hosted runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners) explains why an untrusted pull request must not be able to schedule work there.
+[Packaging CI](../.github/workflows/ci.yml) runs `./release.sh --check-package` on a GitHub-hosted arm64 macOS runner for pull requests and pushes to `main`. It builds the same targets, runs the offline preflight and graph tests, and links both installed consumers. A green CI run verifies packaging, not inference. Keep the physical Mac off the public repository’s runner list: [GitHub’s self-hosted runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners) explains why an untrusted pull request must not be able to schedule work there.
 
 ## Publish a source release
 
@@ -88,6 +88,8 @@ ctest --test-dir build/diagnostics -L diagnostic --output-on-failure
 ```
 
 [`ane_compiler_plans`](../diagnostics/compiler_plans.cpp) compares offline compiler output and checks selected live programs. Live cases submit the original MIL, never a compiled binary. [`ane_runtime_characterization`](../diagnostics/runtime_characterization.cpp) checks numerical behavior such as quantization and accumulation. Timing and system-wide energy or traffic measurements are manual modes; they are not pass criteria for the SDK. Run either tool with `--help` for the available experiments. For example, `./build/diagnostics/ane_runtime_characterization accumulation` runs only the accumulation check.
+
+`./build/diagnostics/ane_compiler_plans matmul-plans` compiles the same 768×768 FP16 matmul with two L2 budgets. On the verified build, the direct offline compiler emits different task streams. The in-memory descriptor route reports the same DRAM estimate for both budgets, and both sessions produce the correct results. Neither observation establishes a physical tile height. This diagnostic is separate from the SDK's [graph-level row partition](api-guide.md#partition-the-output-rows).
 
 ## Check the installed package
 

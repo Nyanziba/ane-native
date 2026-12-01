@@ -1,6 +1,11 @@
 # ane-native
 
-ane-native is a C and C++17 SDK for synchronous inference on the Apple Neural Engine. Open a matrix multiplication session or supply a model as MIL text and weights. The session compiles the model once; subsequent calls can change individual inputs and reuse the rest. C callers use an opaque handle and status codes. C++ callers use a move-only `ane::session` with automatic cleanup.
+ane-native runs inference on the Apple Neural Engine from C or C++17. Choose how you describe the computation:
+
+- **Without writing MIL:** [build a graph in C or C++](examples/graph/) from operations such as matrix multiplication, addition, and ReLU. The SDK generates the MIL (Model Intermediate Language) and packs any weights for you.
+- **With MIL:** [supply your own MIL text](examples/mil/) and any weights. Use this path if you already have a program or need an operation the graph builder doesn’t expose, such as max pooling.
+
+Both paths use Apple’s compiler and return the same kind of session: write inputs, evaluate, and read outputs. Reuse the session to run new inputs without recompiling.
 
 ## Run your first inference
 
@@ -17,24 +22,18 @@ A x B = [19 22; 43 50]
 A x I = [1 2; 3 4]
 ```
 
-The [C++ example](examples/matmul.cpp) writes `A` once, multiplies by `B`, then replaces `B` with the identity matrix and evaluates again. For the same first product in C, run `./build/sdk/ane_matmul_c` ([source](examples/matmul.c)). Neither example requires a model file.
+The [C++ example](examples/graph/matmul.cpp) writes `A` once and changes only the right-hand matrix for the second evaluation. The [C example](examples/graph/matmul.c) computes the first product. Neither requires you to write MIL.
 
-## Run a single ReLU operation
+## Try the same operation both ways
 
-The ReLU example ([C](examples/relu.c), [C++](examples/relu.cpp)) defines one operation in MIL: `max(x, 0)` for each of four FP16 values. It needs no weights. After building as above, run either version:
+These examples add the same two vectors. One uses the [C graph builder](examples/graph/add.c); the other opens [handwritten MIL from C++](examples/mil/add.cpp). Both approaches work in either language.
 
 ```sh
-./build/sdk/ane_relu_c
-./build/sdk/ane_relu_cpp
+./build/sdk/ane_add_c
+./build/sdk/ane_add_cpp
 ```
 
-Each prints:
-
-```text
-ReLU([-2, -1, 0, 3]) = [0, 0, 0, 3]
-```
-
-For elementwise addition, reduction, and 2×2 max pooling, see [Run individual operators](docs/README.md#run-individual-operators) for the inputs, verified outputs, and both source versions.
+Both print `A + B = [5, 0, 3, 5]`. For a larger graph, the [weighted C++ example](examples/graph/relu.cpp) computes `relu(XW + bias)` in one evaluation. Run `./build/sdk/ane_relu_cpp --mil` to print the generated MIL without running it. See the [example index](docs/README.md#run-individual-operators) for the full list.
 
 For a full trained classifier, see the [latest MobileNetV2 benchmark results](benchmarks/README.md) or [run the benchmark](docs/development.md#benchmark-one-image-classification) on your Mac.
 

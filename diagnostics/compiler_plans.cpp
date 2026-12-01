@@ -246,6 +246,11 @@ std::string options_xml(const std::string &policy) {
     plist << (nested ? "</dict>" : "") << "</dict></plist>";
     return plist.str();
 }
+constexpr char schedule_mil[] = R"(program(1.3) { func main<ios18>(tensor<fp16,[1,768,768]> lhs, tensor<fp16,[1,768,768]> rhs) {
+    bool no = const()[name=string("no"),val=bool(false)];
+    tensor<fp16,[1,768,768]> product = matmul(x=lhs,y=rhs,transpose_x=no,transpose_y=no)[name=string("product")];
+} -> (product); })";
+const std::vector<std::string> matmul_modes = {"matmul-l2-128", "matmul-l2-512"};
 std::string live_xml;
 void worker(const std::string &policy) {
     alarm(45);
@@ -268,6 +273,10 @@ void worker(const std::string &policy) {
                 graph = alu_text(g, op);
                 blob.clear();
             }
+    if (policy.rfind("matmul-l2-", 0) == 0) {
+        graph = schedule_mil;
+        blob.clear();
+    }
     const ane_weight weight{"w.bin", blob.data(), blob.size()};
     const ane_program program{graph.data(), graph.size(), blob.empty() ? nullptr : &weight,
                               size_t(!blob.empty())};
@@ -332,8 +341,8 @@ void worker(const std::string &policy) {
         set(CFSTR("L2CacheMode"), CFSTR("L2DisableResident"));
     if (policy.find("-debug") != std::string::npos)
         set(CFSTR("CompileANEProgramForDebugging"), kCFBooleanTrue);
-    if (policy.rfind("budget-", 0) == 0) {
-        int budget = policy.rfind("-64") == policy.size() - 3 ? 64 : 512;
+    if (policy.rfind("budget-", 0) == 0 || policy.rfind("matmul-l2-", 0) == 0) {
+        int budget = std::stoi(policy.substr(policy.rfind('-') + 1));
         cf value(CFNumberCreate(nullptr, kCFNumberIntType, &budget));
         check(value.p, "allocate L2 budget");
         set(CFSTR("L2Size"), value.p);
@@ -1005,6 +1014,77 @@ fs::path executable_path() {
     return fs::canonical(exe);
 }
 
+// A changed task stream is not evidence that a particular physical tile height ran.
+void matmul_plans() {
+    temp_dir root;
+    std::map<std::string, observation> plans;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < matmul_modes.size(); ++i) {
+            const auto &mode = matmul_modes[pass ? matmul_modes.size() - 1 - i : i];
+            run(executable_path(), root.path, mode.c_str());
+            auto plan = inspect(root.path / "work/program");
+            check(plan.flags.count("--fl2-size=" + mode.substr(mode.rfind('-') + 1)),
+                  "matmul compiler did not record requested L2 budget");
+            if (!pass)
+                plans.emplace(mode, plan);
+            else
+                check(same_sections(plans.at(mode), plan), "matmul plan not repeatable");
+            fs::remove_all(root.path / "work");
+        }
+    }
+    const auto &small = plans.at("matmul-l2-128").text, &large = plans.at("matmul-l2-512").text;
+    check(small != large, "L2 budget did not change the emitted matmul tasks");
+    printf("offline: budget 128 / 512 -> %zu / %zu task bytes; physical tile rows unknown\n",
+           small.size(), large.size());
+
+    constexpr size_t n = 768;
+    const ane_program model{schedule_mil, sizeof(schedule_mil) - 1, nullptr, 0};
+    std::vector<float> a(n * n), b(n * n), y(n * n);
+    for (int budget : {128, 512}) {
+        auto options = [&](unsigned limit) {
+            return "<plist version=\"1.0\"><dict><key>h16g</key><dict><key>L2Size</key><integer>" +
+                   std::to_string(budget) + "</integer>" +
+                   (limit ? "<key>DRAMLimit</key><integer>" + std::to_string(limit) + "</integer>"
+                          : "") +
+                   "</dict></dict></plist>";
+        };
+        // Force a compiler refusal to read the live DRAM estimate independently of outputs.
+        live_xml = options(1);
+        try {
+            ane::session probe(model);
+            throw std::runtime_error("unexpected admission at one byte");
+        } catch (const ane::error &e) {
+            if (e.code != ANE_COMPILE || !strstr(e.what(), "over the limit. (4736152 > 1)"))
+                throw;
+            printf("live: requested L2 budget %d, compiler DRAM estimate 4736152 bytes\n", budget);
+        }
+        live_xml = options(0);
+        ane::session s(model);
+        auto lhs = s.tensor_index(ANE_INPUT, "lhs"), rhs = s.tensor_index(ANE_INPUT, "rhs");
+        for (size_t trial : {0u, 1u}) {
+            // Right-multiply by a signed permutation: exact at FP16 precision, including
+            // boundaries.
+            std::fill(b.begin(), b.end(), 0);
+            auto column = [=](size_t k) { return (k * 5 + trial * 127 + 1) % n; };
+            for (size_t k = 0; k < n; ++k)
+                b[k * n + column(k)] = (k + trial) % 2 ? -1 : 1;
+            for (size_t j = 0; j < a.size(); ++j)
+                a[j] = int((j * 17 + j / n * 13 + trial * 19) % 61) - 30;
+            s.write(lhs, a.data(), a.size());
+            s.write(rhs, b.data(), b.size());
+            s.evaluate();
+            s.read(0, y.data(), y.size());
+            for (size_t row = 0; row < n; ++row)
+                for (size_t k = 0; k < n; ++k)
+                    check(y[row * n + column(k)] == a[row * n + k] * b[k * n + column(k)],
+                          "matmul signed permutation mismatch");
+        }
+        s.close();
+        printf("live: requested L2 budget %d, original MIL, %zu exact values (two inputs)\n",
+               budget, 2 * n * n);
+    }
+    live_xml.clear();
+}
 void spill_series(bool bench, bool meter = false) {
     if (meter) {
         int yes = 1;
@@ -1024,6 +1104,7 @@ const experiment experiments[] = {
     {"task-plans", [] { compare(executable_path(), true); }},
     {"named-spill", [] { spill_plans(executable_path()); }},
     {"live-limit", live_limit},
+    {"matmul-plans", matmul_plans},
     {"live-epilogue", live_epilogue},
     {"live-alu", live_alu},
     {"live-spill", [] { spill_series(false); }},
@@ -1049,7 +1130,7 @@ int main(int argc, char **argv) try {
         auto known = [&](const auto &modes) {
             return std::find(modes.begin(), modes.end(), argv[2]) != modes.end();
         };
-        check(known(spill_modes) || known(l2_modes) || known(plan_modes),
+        check(known(spill_modes) || known(l2_modes) || known(plan_modes) || known(matmul_modes),
               "unknown compiler condition");
         if (!verified_host())
             return 77;

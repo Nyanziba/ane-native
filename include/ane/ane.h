@@ -78,6 +78,51 @@ typedef struct {
     int transpose_lhs, transpose_rhs;
 } ane_matmul;
 ane_status ane_open_matmul(const ane_matmul *, ane_session **, ane_setup_times *, ane_error *);
+/* Same operands and result as ane_open_matmul. Partition the M output rows in the submitted
+   graph into blocks of rows_per_block (1..M, at most 32 blocks); the last may be shorter.
+   One session and one evaluate call. Does not select physical ANE tile sizes. */
+ane_status ane_open_matmul_by_rows(const ane_matmul *, size_t rows_per_block, ane_session **,
+                                   ane_setup_times *, ane_error *);
+/* Build one FP16 procedure without writing MIL. Shapes and buffers are in dense C,H,W
+   order (unit batch). Values are borrowed handles: use only with their live graph.
+   Serialize calls on each graph. Failed edits leave it usable and clear the value output. */
+typedef struct ane_graph ane_graph;
+typedef struct {
+    size_t channels, height, width;
+} ane_shape;
+typedef struct {
+    const ane_graph *owner;
+    size_t index;
+} ane_value;
+ane_status ane_graph_create(ane_graph **out, ane_error *);
+void ane_graph_destroy(ane_graph *); /* NULL is allowed. */
+ane_status ane_graph_input(ane_graph *, const char *name, ane_shape, ane_value *out, ane_error *);
+/* Constants are copied immediately, rounded to binary16 from float or copied bit-for-bit. */
+ane_status ane_graph_constant(ane_graph *, ane_shape, const float *, size_t elements,
+                              ane_value *out, ane_error *);
+ane_status ane_graph_constant_f16(ane_graph *, ane_shape, const uint16_t *, size_t elements,
+                                  ane_value *out, ane_error *);
+/* Matmul uses single-channel matrices. Transpose flags (0 or 1) describe stored operands.
+   Add and mul broadcast independently on each axis: extents must match or one must be 1. */
+ane_status ane_graph_matmul(ane_graph *, ane_value lhs, ane_value rhs, int transpose_lhs,
+                            int transpose_rhs, ane_value *out, ane_error *);
+/* Split the effective lhs rows in the submitted graph; same limits as ane_open_matmul_by_rows. */
+ane_status ane_graph_matmul_by_rows(ane_graph *, ane_value lhs, ane_value rhs,
+                                    size_t rows_per_block, int transpose_lhs, int transpose_rhs,
+                                    ane_value *out, ane_error *);
+ane_status ane_graph_add(ane_graph *, ane_value, ane_value, ane_value *out, ane_error *);
+ane_status ane_graph_mul(ane_graph *, ane_value, ane_value, ane_value *out, ane_error *);
+ane_status ane_graph_relu(ane_graph *, ane_value, ane_value *out, ane_error *);
+ane_status ane_graph_shape(const ane_graph *, ane_value, ane_shape *out, ane_error *);
+/* Export a computed value by name. I/O names are unique ASCII identifiers starting with a
+   letter, up to 63 characters; the ane_ prefix is reserved. Look up compiled slots by name. */
+ane_status ane_graph_output(ane_graph *, const char *name, ane_value, ane_error *);
+/* Offline. Requires an input, an output, and a path from every value to an output. Success
+   seals the graph: further edits return ANE_STATE. Repeated builds return the same program.
+   Program buffers are borrowed until graph destruction. A failed build clears *out. */
+ane_status ane_graph_build(ane_graph *, ane_program *out, ane_error *);
+/* Build, open and check the compiled I/O names and shapes. Session outlives the graph. */
+ane_status ane_graph_open(ane_graph *, ane_session **out, ane_setup_times *, ane_error *);
 /* Procedures share one loaded model but own separate inputs, outputs and result state.
    Enumerated in increasing framework ID. ID 0 is initially selected. Indices in
    this API are enumeration positions; do not treat the private ID as an index. */
