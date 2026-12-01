@@ -14,3 +14,8 @@ ane_contract_test(integration session integration/session.c)
 ane_contract_test(integration tensors integration/tensors.cpp)
 ane_contract_test(integration procedures integration/procedures.cpp)
 ane_contract_test(integration matmul integration/matmul.cpp)
+
+add_test(NAME unit.graph COMMAND ane_test_preflight graph)
+set_tests_properties(unit.graph PROPERTIES LABELS unit TIMEOUT 60)
+add_test(NAME integration.graph COMMAND ane_test_matmul graph)
+set_tests_properties(integration.graph PROPERTIES LABELS integration TIMEOUT 60 RESOURCE_LOCK ane_model_stage)
