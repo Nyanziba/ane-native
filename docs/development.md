@@ -10,6 +10,7 @@ The `ane_native` target builds the C ABI from [`src/ane.cpp`](../src/ane.cpp). T
 | `ANE_BUILD_EXAMPLES` | On | Build all [operator examples](README.md#run-individual-operators) in C and C++. Defaults to off when included with `add_subdirectory`. |
 | `BUILD_TESTING` | On | Register top-level SDK tests, including the examples when enabled. |
 | `ANE_BUILD_DIAGNOSTICS` | Off | Build the compiler and runtime diagnostic tools and register their regression cases in a top-level test build. |
+| `ANE_BUILD_BENCHMARKS` | Off | Build the native [inference benchmark](#benchmark-one-image-classification). This does not fetch models or register a CTest. |
 
 To build just the library, turn off `BUILD_TESTING` and `ANE_BUILD_EXAMPLES`. Installation does not include test or example executables.
 
@@ -32,6 +33,21 @@ To run one group, add the corresponding `-L` filter:
 | `-L smoke` | Each [operator example](README.md#run-individual-operators) runs as a standalone C or C++ application and checks its output. Requires `ANE_BUILD_EXAMPLES=ON`. |
 
 Each integration executable also runs directly, e.g. `./build/check/tests/ane_test_procedures`. CTest serializes on-device cases within a test run. Finish one build tree’s tests before starting another’s.
+
+## Benchmark one image classification
+
+On an Apple silicon Mac with macOS 15 or newer, Apple Command Line Tools, CMake and [uv](https://docs.astral.sh/uv/), run:
+
+```sh
+./benchmarks/run.sh --setup  # Once: fetch and verify the trained weights and three photos, then export the model.
+./benchmarks/run.sh          # Offline: print median latency for the same crops on each implementation.
+```
+
+Each successful run replaces the [benchmark results](../benchmarks/README.md) with the terminal output and a command to replay the same inputs. Setup and failed runs leave the previous report intact.
+
+The [workload](../benchmarks/workload.py) draws distinct 224×224 crops and computes all 1,000 reference logits with the original FP32 PyTorch model. The two timed paths use the same FP16 MobileNetV2 export. Python prepares inputs and reference answers; it is not in the timing loop.
+
+The [native harness](../benchmarks/mobilenet_v2.mm) loads each model once, discards three warm-up predictions, and rotates which implementation runs first. The clock starts with a normalized host tensor and stops when the scores have been copied to the caller's buffer. Each score must be finite and within 0.25 of its reference, the root-mean-square error must be at most 0.05, and the predicted class must be within 0.1 of the reference's best logit. A failed implementation prints `INVALID` instead of a time and the command exits nonzero. This is inference latency, not ImageNet accuracy, camera-to-screen latency, or energy consumption.
 
 ## Run hardware and compiler diagnostics
 

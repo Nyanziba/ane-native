@@ -36,6 +36,8 @@ ReLU([-2, -1, 0, 3]) = [0, 0, 0, 3]
 
 For elementwise addition, reduction, and 2×2 max pooling, see [Run individual operators](docs/README.md#run-individual-operators) for the inputs, verified outputs, and both source versions.
 
+For a full trained classifier, see the [latest MobileNetV2 benchmark results](benchmarks/README.md) or [run the benchmark](docs/development.md#benchmark-one-image-classification) on your Mac.
+
 ## Use it in your project
 
 ```sh

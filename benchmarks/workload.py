@@ -1,0 +1,161 @@
+# /// script
+# requires-python = ">=3.13,<3.14"
+# dependencies = ["torch==2.7.0", "torchvision==0.22.0", "coremltools==9.0", "numpy==2.2.6", "pillow==13.0.0"]
+# ///
+"""Prepare the pinned workload; provide fresh input tensors and independent FP32 answers."""
+
+import argparse
+import hashlib
+import random
+import secrets
+import subprocess
+import sys
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.request import urlopen
+
+import coremltools as ct
+import numpy as np
+import torch
+from PIL import Image
+from torchvision.models import mobilenet_v2
+from torchvision.transforms import functional as F
+
+ASSETS = Path(__file__).resolve().parents[1] / "build/benchmark/assets"
+VISION = "https://raw.githubusercontent.com/pytorch/vision/9eb57cd5c96be7fe31923eb65399c3819d064587/gallery/assets/"
+FILES = {
+    "weights.pth": ("https://download.pytorch.org/models/mobilenet_v2-7ebf99e0.pth", "7ebf99e03e254b273379b23edca7ec0da9f48273b23a332b93c1c99d49e86e8f"),
+    "dog.jpg": ("https://raw.githubusercontent.com/pytorch/hub/c3beaae7d32fca2a23fec30aa7938ef5c9b6e5d5/images/dog.jpg", "f3f87bb8ab3c26c7ecfd3ac60421d7f32b0503d1d6c5baf8bac42ed93d86351a"),
+    "dog2.jpg": (VISION + "dog2.jpg", "91c383f13fe7baf1c5306def5f50cc5bb0241e64065c081ad57671d33c503891"),
+    "astronaut.jpg": (VISION + "astronaut.jpg", "874dba0332a5a9a6a9268e732745f57c7ba21bc733867463daaae4a766f0a03f"),
+}
+PACKAGE = ASSETS / "classifier.mlpackage"
+WARMUP, MEASURED = 3, 31
+
+
+def verify_assets(download=False):
+    for name, (url, digest) in FILES.items():
+        path = ASSETS / name
+        if path.exists():
+            data = path.read_bytes()
+        elif download:
+            with urlopen(url, timeout=60) as response:
+                data = response.read()
+        else:
+            raise ValueError(f"missing {name}; run benchmarks/run.sh --setup first")
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"checksum mismatch: {path}")
+        if not path.exists():
+            path.write_bytes(data)
+
+
+def reference_model():
+    model = mobilenet_v2().eval()
+    model.load_state_dict(torch.load(ASSETS / "weights.pth", weights_only=True))
+    return model
+
+
+def setup(model):
+    # Keep batch and class as explicit axes for the SDK's image-shaped tensor interface.
+    net = torch.nn.Sequential(model, torch.nn.Unflatten(1, (1000, 1, 1))).eval()
+    trace = torch.jit.trace(net, torch.zeros(1, 3, 224, 224))
+    program = ct.convert(trace, inputs=[ct.TensorType(name="image", shape=(1, 3, 224, 224), dtype=np.float32)],
+                         outputs=[ct.TensorType(name="scores", dtype=np.float32)],
+                         compute_precision=ct.precision.FLOAT16,
+                         minimum_deployment_target=ct.target.macOS15, skip_model_load=True)
+    with tempfile.TemporaryDirectory(dir=ASSETS) as tmp:
+        ready = Path(tmp) / PACKAGE.name
+        program.save(str(ready))
+        if not PACKAGE.exists():
+            ready.rename(PACKAGE)
+
+
+def verify_package():
+    # The converter puts the date in metadata; neither the graph nor its weights may vary.
+    root = PACKAGE / "Data/com.apple.CoreML"
+    if not root.is_dir():
+        raise ValueError("missing model; run benchmarks/run.sh --setup first")
+    spec = ct.utils.load_spec(str(root / "model.mlmodel"))
+    spec.description.metadata.userDefined.pop("com.github.apple.coremltools.conversion_date", None)
+    graph = hashlib.sha256(spec.SerializeToString(deterministic=True)).hexdigest()
+    weights = hashlib.sha256((root / "weights/weight.bin").read_bytes()).hexdigest()
+    if (graph, weights) != ("69d2039d2f525a3ca51039a14d507691b8ec7e69035b213e7b0d59ccda12198c",
+                            "673f7753a168a5c68bcfc1a25044f98dba5794b360fe72c2390f267a8e2b121d"):
+        raise ValueError("unexpected MobileNetV2 graph or weights; no benchmark was run")
+
+
+@torch.inference_mode()
+def write_cases(stream, model, seed):
+    rng = random.Random(seed)
+    photos = [F.resize(Image.open(ASSETS / n).convert("RGB"), 256) for n in FILES if n.endswith(".jpg")]
+    seen = set()
+    for i in range(WARMUP + MEASURED):
+        photo = photos[i % len(photos)]
+        while True:
+            x, y = rng.randrange(photo.width - 223), rng.randrange(photo.height - 223)
+            key = i % len(photos), x, y
+            if key not in seen:
+                seen.add(key)
+                break
+        tensor = F.to_tensor(photo.crop((x, y, x + 224, y + 224)))
+        tensor = F.normalize(tensor, (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)).unsqueeze(0)
+        stream.write(tensor.numpy().tobytes())
+        stream.write(model(tensor).numpy().tobytes())
+    stream.seek(0)
+
+
+def update_report(output, seed):
+    report = Path(__file__).with_name("README.md")
+    timestamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    text = (
+        "# Benchmark results\n\n"
+        "Generated by `benchmarks/run.sh`. Do not edit by hand.\n\n"
+        f"Latest validated run ({timestamp}); median inference latency:\n\n"
+        f"```text\n{output.rstrip()}\n```\n\n"
+        f"Replay these inputs with `./benchmarks/run.sh --seed {seed}`. "
+        "See [setup and measurement rules](../docs/development.md#benchmark-one-image-classification).\n"
+    )
+    with tempfile.TemporaryDirectory(dir=report.parent) as tmp:
+        ready = Path(tmp) / report.name
+        ready.write_text(text, encoding="utf-8")
+        ready.replace(report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--setup", action="store_true")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("executable", type=Path, nargs="?")
+    args = parser.parse_args()
+    if args.setup == (args.executable is not None):
+        parser.error("choose --setup or supply the benchmark executable")
+    torch.set_num_threads(1)
+    if args.setup:
+        ASSETS.mkdir(parents=True, exist_ok=True)
+    verify_assets(download=args.setup)
+    model = reference_model()
+    if args.setup and not PACKAGE.exists():
+        setup(model)
+    verify_package()
+    if args.setup:
+        print("Benchmark ready. Run benchmarks/run.sh")
+        return 0
+
+    seed = args.seed if args.seed is not None else secrets.randbits(32)
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as cases:
+        compiled = ct.utils.compile_model(str(PACKAGE), str(Path(tmp) / "classifier.mlmodelc"))
+        write_cases(cases, model, seed)
+        run = subprocess.run([args.executable, compiled, str(seed), str(WARMUP), str(MEASURED)],
+                             stdin=cases, stdout=subprocess.PIPE, text=True)
+    sys.stdout.write(run.stdout)
+    if run.returncode == 0:
+        update_report(run.stdout, seed)
+    return run.returncode
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError) as error:
+        sys.exit(str(error))

@@ -7,6 +7,7 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 option(ANE_BUILD_EXAMPLES "Build the C and C++ operator examples" ${PROJECT_IS_TOP_LEVEL})
 option(ANE_BUILD_DIAGNOSTICS "Build opt-in compiler and runtime diagnostics" OFF)
+option(ANE_BUILD_BENCHMARKS "Build the standalone inference benchmark" OFF)
 
 add_library(ane_native src/ane.cpp)
 add_library(ane::ane_native ALIAS ane_native)
@@ -37,6 +38,15 @@ if(ANE_BUILD_EXAMPLES)
       ane_add_example(${op} ${lang})
     endforeach()
   endforeach()
+endif()
+
+if(ANE_BUILD_BENCHMARKS)
+  enable_language(OBJCXX)
+  add_executable(ane_benchmark benchmarks/mobilenet_v2.mm)
+  set_target_properties(ane_benchmark PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED YES
+                        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_options(ane_benchmark PRIVATE -fobjc-arc -Wall -Wextra -Wpedantic)
+  target_link_libraries(ane_benchmark PRIVATE ane_native "-framework Foundation" "-framework CoreML")
 endif()
 
 if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND ANE_BUILD_DIAGNOSTICS)
