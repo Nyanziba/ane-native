@@ -76,6 +76,24 @@ With image splitting (Hugging Face default, mini): 16 tiles + 1 global view = 17
 3.06 s (cosine 0.99993 vs HF); prefill + answer 15.7 s, 15.53 ms per answer token. The answer
 differs from HF FP32 in wording ("there is" vs "we can see") but describes the same scene.
 
+### Power (mini, `power_bench.py`)
+
+SoC power from IOReport "Energy Model" (`build/ane_power`, no root): CPU + GPU + ANE + DRAM +
+fabric. Not wall power (no fan, SSD, power supply). Each row is a 10 s window of repeated work.
+
+| Workload | rate | CPU | GPU | ANE | DRAM | SoC total | energy |
+|---|---|---|---|---|---|---|---|
+| idle | | 1.23 W | 0.07 W | 0.00 W | 0.17 W | 1.78 W | |
+| YOLO11n ane-native | 713 image/s | 1.66 W | 0.07 W | 4.23 W | 0.65 W | 7.78 W | 10.9 mJ/image |
+| YOLO11n torch MPS | 97.6 image/s | 7.20 W | 7.39 W | 0 | 1.19 W | 17.47 W | 179 mJ/image |
+| YOLO11n torch CPU | 20.6 image/s | 7.88 W | 0.07 W | 0 | 0.66 W | 9.68 W | 470 mJ/image |
+| SmolLM2-135M ane-native (linked KV, 512) | 88.0 token/s | 1.62 W | 0.07 W | 1.22 W | 1.67 W | 6.63 W | 75 mJ/token |
+| SmolLM2-135M torch MPS | 38.9 token/s | 6.93 W | 0.73 W | 0 | 1.04 W | 10.16 W | 261 mJ/token |
+| SmolLM2-135M torch CPU | 88.6 token/s | 5.26 W | 0.07 W | 0 | 1.69 W | 9.25 W | 104 mJ/token |
+
+The ane-native LLM rate counts generated tokens only, but its time includes feeding the
+~30 prompt tokens one by one, so it understates the decode rate.
+
 ### Training (time per step)
 
 | Workload | machine | torch CPU | torch MPS | ane-native | result |
