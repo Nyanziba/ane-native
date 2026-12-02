@@ -6,13 +6,17 @@
 # ///
 """SmolVLM-256M-Instruct on the ANE: image encoder in one session, language model with a KV cache.
 
-The image is not split into tiles (one 512 x 512 view, 64 image tokens) so the prompt fits
-CONTEXT. Image features replace the <image> token embeddings, then the prompt is prefilled
-token by token through the cached decoder from llm_kv.py.
+By default the image is split the way Hugging Face does it (up to 4 x 4 tiles of 512 x 512 plus
+one global view, 64 image tokens each); ANE_VLM_SPLIT=0 keeps only the global view. Every view
+goes through the same encoder session. Image features replace the <image> token embeddings, then
+the prompt is prefilled token by token through the cached decoder from llm_kv.py, whose CONTEXT
+is sized to the prompt.
 
 usage: uv run --script vlm.py [image] [question]
 """
 
+import math
+import os
 import sys
 import time
 from types import SimpleNamespace
@@ -30,14 +34,16 @@ from llm import MASK_VALUE
 
 MODEL_ID = "HuggingFaceTB/SmolVLM-256M-Instruct"
 NEW_TOKENS = 64
-CONTEXT = 256  # about 90 prompt tokens with one 64-token image view, plus the answer
+SPLIT_IMAGE = os.environ.get("ANE_VLM_SPLIT", "1") != "0"
+CONTEXT_STEP = 128  # CONTEXT is rounded up to this so similar prompts share a compiled model
 
 
 class ImageEncoder(nn.Module):
-    """One full 512 x 512 view -> [1, text_hidden, 1, image_tokens] features.
+    """One 512 x 512 view (a tile or the global view) -> [1, text_hidden, 1, image_tokens].
 
-    Position ids are the identity for an unpadded full-size image, so the bucketize step in
-    the Hugging Face embeddings (which does not convert) is skipped.
+    Position ids are the identity for an unpadded full-size view, so the bucketize step in the
+    Hugging Face embeddings (which does not convert) is skipped. The processor resizes images to
+    multiples of 512 before splitting, so every view is full-size.
     """
 
     def __init__(self, vlm):
@@ -102,37 +108,54 @@ def decode(session, config, embedding_rows, head, end_token):
     return generated, float(np.median(latencies)) if latencies else float("nan")
 
 
+def encode_views(compiled_directory, views):
+    """Every view through one encoder session -> [views * image_tokens, text_hidden]."""
+    with ane_ctypes.Session(compiled_directory) as session:
+        features = []
+        for view in views:
+            session.write("pixels", view[None].numpy())
+            session.evaluate()
+            features.append(session.read("features")[:, 0].T)  # [image_tokens, text_hidden]
+        return np.concatenate(features)
+
+
 def main():
-    llm_kv.CONTEXT = CONTEXT  # the cached decoder reads its window length from this module global
     image_path = sys.argv[1] if len(sys.argv) > 1 else str(
         harness.EXPERIMENTS.parent / "build/benchmark/assets/dog.jpg")
     question = sys.argv[2] if len(sys.argv) > 2 else "Describe this image briefly."
     image = Image.open(image_path).convert("RGB")
     processor = AutoProcessor.from_pretrained(MODEL_ID)
-    processor.image_processor.do_image_splitting = False
+    processor.image_processor.do_image_splitting = SPLIT_IMAGE
     vlm = AutoModelForVision2Seq.from_pretrained(MODEL_ID, torch_dtype=torch.float32).eval()
     batch, input_ids = prompt_embeddings(vlm, processor, image, question)
     end_token = processor.tokenizer.convert_tokens_to_ids("<end_of_utterance>")
+    # The cached decoder reads its window length from this module global.
+    llm_kv.CONTEXT = math.ceil((len(input_ids) + NEW_TOKENS) / CONTEXT_STEP) * CONTEXT_STEP
 
     with torch.inference_mode():
+        start = time.perf_counter()
         reference = vlm.generate(**batch, max_new_tokens=NEW_TOKENS, do_sample=False)
+        torch_seconds = time.perf_counter() - start
     reference_new = reference[0, len(input_ids):].tolist()
-    print(f"torch : {processor.tokenizer.decode(reference_new)!r}")
+    print(f"torch : {processor.tokenizer.decode(reference_new)!r} ({torch_seconds:.1f} s on CPU)")
 
-    pixels = batch["pixel_values"][0, :1]  # [1, 3, 512, 512]
+    views = batch["pixel_values"][0]  # [views, 3, 512, 512]
     encoder = ImageEncoder(vlm).eval()
     with torch.inference_mode():
-        expected_features = encoder(pixels)
         hf_features = vlm.model.get_image_features(batch["pixel_values"],
                                                    batch["pixel_attention_mask"])
-    print(f"image encoder rewrite vs HF: cosine "
-          f"{harness.cosine(expected_features[0, :, 0].T.numpy(), hf_features.numpy()):.6f}")
+    hf_features = hf_features.reshape(-1, hf_features.shape[-1]).numpy()
 
-    # Image encoder: torch CPU / MPS, Core ML CPU+ANE and ane-native, same timing method.
-    results = harness.compare("smolvlm_256m_vision", encoder, {"pixels": pixels}, ["features"],
-                              iterations=20)
-    features = next(result for result in results if result.backend == "ane-native")
-    features = features.outputs["features"][0, :, 0].T  # [64, text_hidden]
+    # One view: torch CPU / MPS, Core ML CPU+ANE and ane-native, same timing method.
+    harness.compare("smolvlm_256m_vision", encoder, {"pixels": views[:1]}, ["features"],
+                    iterations=20)
+    package = harness.convert("smolvlm_256m_vision", encoder, {"pixels": views[:1]},
+                              ["features"])
+    start = time.perf_counter()
+    features = encode_views(harness.compiled_directory(package), views)
+    encode_milliseconds = (time.perf_counter() - start) * 1000
+    print(f"{len(views)} views encoded on the ANE in {encode_milliseconds:.0f} ms, "
+          f"cosine vs HF {harness.cosine(features, hf_features):.6f}")
 
     text = vlm.model.text_model
     embedding = text.embed_tokens.weight.detach().numpy()
@@ -143,14 +166,18 @@ def main():
         raise RuntimeError(f"{len(image_positions)} image tokens but {len(features)} features")
     for row, position in enumerate(image_positions):
         rows[position] = features[row]
-    print(f"prompt {len(rows)} tokens ({len(image_positions)} image)")
+    print(f"prompt {len(rows)} tokens ({len(image_positions)} image), "
+          f"CONTEXT {llm_kv.CONTEXT}")
 
     shim = text_model_shim(vlm)
     with ane_ctypes.Session(llm_kv.convert(shim, "smolvlm_256m_text")) as text_session:
         head = {"weight": vlm.lm_head.weight.detach().numpy(), "embedding": embedding}
+        start = time.perf_counter()
         generated, milliseconds = decode(text_session, shim.config, rows, head, end_token)
+        total_seconds = time.perf_counter() - start
     print(f"ANE   : {processor.tokenizer.decode(generated)!r}")
-    print(f"identical to torch: {generated == reference_new}, {milliseconds:.2f} ms/token")
+    print(f"identical to torch: {generated == reference_new}, {milliseconds:.2f} ms/token, "
+          f"prefill + answer {total_seconds:.1f} s")
 
 
 if __name__ == "__main__":

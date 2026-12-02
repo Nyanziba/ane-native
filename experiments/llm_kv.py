@@ -3,7 +3,7 @@
 # dependencies = ["torch==2.7.0", "coremltools==9.0", "numpy==2.2.6", "transformers==4.52.4",
 #                 "safetensors==0.5.3", "huggingface_hub==0.33.0"]
 # ///
-"""SmolLM2-135M-Instruct decoding one token at a time with a KV cache on the ANE.
+"""A Llama-style decoder (SmolLM2-135M-Instruct by default, ANE_LLM_MODEL) decoding one token at a time with a KV cache on the ANE.
 
 All 30 layers' keys (and values) live in one tensor [1, layers, kv_channels, CONTEXT], because
 ane-native allows at most 32 inputs. The graph writes this token's keys/values into the cache
@@ -13,6 +13,7 @@ with a one-hot blend and returns the full cache. Two ways to carry the cache to 
 (Concatenating the new key onto the cache instead fails ANE compilation on macOS 26.6.2.)
 """
 
+import gc
 import os
 import time
 
@@ -26,6 +27,9 @@ import harness
 from llm import MASK_VALUE, MODEL_ID, DecoderLayer, RmsNorm, rotate_half
 
 CONTEXT = int(os.environ.get("ANE_KV_CONTEXT", "512"))
+# "host,linked" by default. linked opens a second copy of the weights, so large models may
+# want "linked" only (host mode also copies the whole cache through the CPU every token).
+MODES = os.environ.get("ANE_KV_MODES", "host,linked").split(",")
 NEW_TOKENS = 64
 
 
@@ -90,7 +94,7 @@ def step_inputs(config, embedding, token, position):
             "sin": sin.numpy(), "mask": mask, "position": one_hot}
 
 
-def decode(sessions, config, embedding, prompt_ids, end_token, cache_shape, linked):
+def decode(sessions, config, embedding, head, prompt_ids, end_token, cache_shape, linked):
     """Greedy decoding; the prompt is fed token by token too. Returns ids, median ms/token."""
     zeros = np.zeros(cache_shape, np.float32)
     key_cache, value_cache = zeros, zeros
@@ -113,7 +117,7 @@ def decode(sessions, config, embedding, prompt_ids, end_token, cache_shape, link
                 value_cache = session.read("new_values" + suffix)[None]
         previous = (session, suffix)
         if position == len(tokens) - 1:
-            tokens.append(int(np.argmax(embedding @ session.read("final" + suffix).ravel())))
+            tokens.append(int(np.argmax(head @ session.read("final" + suffix).ravel())))
             latencies.append((time.perf_counter() - start) * 1000)
             if tokens[-1] == end_token:
                 break
@@ -142,6 +146,7 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(MODEL_ID, torch_dtype=torch.float32).eval()
     config = model.config
     embedding = model.model.embed_tokens.weight.detach().numpy()
+    head = model.lm_head.weight.detach().numpy()  # same array as embedding when tied
     kv_channels = config.num_key_value_heads * (config.hidden_size // config.num_attention_heads)
     cache_shape = (1, config.num_hidden_layers, kv_channels, CONTEXT)
     messages = [{"role": "user", "content": "Write a short poem about the ocean."}]
@@ -149,19 +154,34 @@ def main():
     end_token = tokenizer.eos_token_id
 
     prompt = torch.tensor([prompt_ids])
-    reference = model.generate(prompt, attention_mask=torch.ones_like(prompt),
-                               max_new_tokens=NEW_TOKENS, do_sample=False)[0].tolist()
+    with torch.inference_mode():
+        reference = model.generate(prompt, attention_mask=torch.ones_like(prompt),
+                                   max_new_tokens=NEW_TOKENS, do_sample=False)[0].tolist()
     print(f"torch: {tokenizer.decode(reference[len(prompt_ids):])!r}\n")
 
-    with (ane_ctypes.Session(convert(model, "smollm2_kv_a")) as session_a,
-          ane_ctypes.Session(convert(model, "smollm2_kv_b", "_b")) as session_b):
-        sessions = [(session_a, ""), (session_b, "_b")]
-        for linked in (False, True):
-            tokens, milliseconds = decode(sessions, config, embedding, prompt_ids, end_token,
-                                          cache_shape, linked)
-            print(f"{'linked' if linked else 'host':6s} {milliseconds:.2f} ms/token, "
-                  f"identical to torch: {tokens == reference}")
-            print(f"       {tokenizer.decode(tokens[len(prompt_ids):])!r}")
+    slug = MODEL_ID.split("/")[-1].lower().replace("-", "_").replace(".", "_")
+    directories = {"host": convert(model, f"{slug}_kv_a")}
+    if "linked" in MODES:
+        directories["linked"] = convert(model, f"{slug}_kv_b", "_b")
+    del model  # the FP32 torch copy is no longer needed; large models need the memory
+    gc.collect()
+
+    with ane_ctypes.Session(directories["host"]) as session_a:
+        sessions = [(session_a, "")]
+        if "linked" in MODES:
+            sessions.append((ane_ctypes.Session(directories["linked"]), "_b"))
+        try:
+            for mode in MODES:
+                linked = mode == "linked"
+                tokens, milliseconds = decode(sessions, config, embedding, head, prompt_ids,
+                                              end_token, cache_shape, linked)
+                print(f"{mode:6s} {milliseconds:.2f} ms/token, "
+                      f"identical to torch: {tokens == reference}")
+                print(f"       {tokenizer.decode(tokens[len(prompt_ids):])!r}")
+        finally:
+            for session, _ in sessions[1:]:
+                session.close()
+
 
 if __name__ == "__main__":
     main()
