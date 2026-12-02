@@ -103,6 +103,7 @@ def main():
     package_a = harness.convert("loop_block", block, {"x": x}, ["out"])
     package_b = harness.convert("loop_block_b", Renamed(block), {"y": x}, ["out_b"])
     io_directory = package_a.with_suffix(".io")
+    io_directory.mkdir(exist_ok=True)
     x.numpy().astype(np.float32).tofile(io_directory / "in_x.f32")
     with torch.inference_mode():
         reference = Unrolled(block, LOOPS)(x).numpy()
