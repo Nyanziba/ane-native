@@ -9,6 +9,7 @@ The ANE needs fixed shapes, so each generated token re-runs the full CONTEXT win
 causal mask (no KV cache). Compared with Hugging Face generate (KV cache) on CPU and MPS.
 """
 
+import os
 import time
 
 import numpy as np
@@ -19,7 +20,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 import ane_ctypes
 import harness
 
-MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
+MODEL_ID = os.environ.get("ANE_LLM_MODEL", "HuggingFaceTB/SmolLM2-135M-Instruct")
 CONTEXT = 128
 NEW_TOKENS = 48
 WARMUP_GENERATIONS = 2
@@ -167,7 +168,8 @@ def main():
         rewritten = decoder(window.transpose(1, 2).unsqueeze(2))[0, :, 0, :len(prompt_ids)].T.numpy()
     print(f"rewritten decoder vs HF: cosine {harness.cosine(rewritten, reference):.6f}")
 
-    package = harness.convert("smollm2_135m", decoder,
+    slug = MODEL_ID.split("/")[-1].lower().replace("-", "_").replace(".", "_")
+    package = harness.convert(slug, decoder,
                               {"hidden": window.transpose(1, 2).unsqueeze(2)}, ["final"])
     with ane_ctypes.Session(harness.compiled_directory(package)) as session:
         print(f"ANE compile {session.setup_times.compile_ns / 1e6:.0f} ms")

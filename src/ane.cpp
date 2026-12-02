@@ -156,7 +156,12 @@ void check_call(bool ok, id e, ane_status code, const char *stage) {
     }
     throw failure(code, msg);
 }
-constexpr size_t max_bytes = 256u << 20;
+// Library-wide cap on weights, one tensor and all I/O surfaces. Override at build time
+// (-DANE_MAX_BYTES=...) to probe what the ANE compiler itself accepts.
+#ifndef ANE_MAX_BYTES
+#define ANE_MAX_BYTES (size_t(256) << 20)
+#endif
+constexpr size_t max_bytes = ANE_MAX_BYTES;
 size_t mul(size_t a, size_t b) {
     require(a && b && a <= max_bytes / b, ANE_LAYOUT, "zero or oversized tensor");
     return a * b;

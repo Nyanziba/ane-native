@@ -12,3 +12,6 @@ target_link_libraries(ane_loop PRIVATE ane::ane_native)
 add_library(ane_native_shared SHARED ${CMAKE_CURRENT_SOURCE_DIR}/../src/ane.cpp)
 target_include_directories(ane_native_shared PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(ane_native_shared PRIVATE "-framework Foundation" "-framework CoreFoundation" "-framework IOSurface" objc)
+# Probe the ANE compiler beyond the library's 256 MiB cap (weights, tensors, I/O).
+set(ANE_EXPERIMENT_MAX_BYTES "2147483648" CACHE STRING "ANE_MAX_BYTES for the shared library")
+target_compile_definitions(ane_native_shared PRIVATE ANE_MAX_BYTES=size_t\(${ANE_EXPERIMENT_MAX_BYTES}\))
