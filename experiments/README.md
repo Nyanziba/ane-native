@@ -32,6 +32,8 @@ from the upstream native benchmark. Run-to-run noise is about +/-10%.
 | One block x24 in C++, host round trip / linked | | | | 7.24 / 6.51 ms | |
 | YOLO11n 640x640, no NMS | 101 ms | 22.6 ms | 2.08 ms | 2.00 ms | 0.99998 |
 | SmolLM2-135M-Instruct, per token (48 tokens) | 30.4 ms (KV cache) | 76.7 ms (KV cache) | – | 9.69 ms (full 128 window) | 0.99963 vs HF; greedy answer identical up to EOS |
+| SmolLM2-135M with KV cache, CONTEXT 128: host / linked cache | | | | 8.82 / 8.44 ms | 64 greedy tokens identical to torch |
+| Same, CONTEXT 512: host / linked cache | | | | 15.15 / 11.95 ms | 64 greedy tokens identical to torch |
 | MNIST MLP training step (batch 128, SGD) | 0.58–0.74 ms | 0.95 ms | – | 0.43–0.73 ms | test 96.13% vs 96.47% (FP32) after 2 epochs |
 
 ## Findings
@@ -44,6 +46,11 @@ from the upstream native benchmark. Run-to-run noise is about +/-10%.
   of the window. 135M parameters fit the 256 MiB weight limit once the embedding / LM head stay
   on the CPU. Compile takes ~10 s. torch MPS is slow here because of per-token overhead of
   `generate` on a tiny model, not the GPU itself.
+- KV cache: all layers' keys / values in one [1, 30, 192, CONTEXT] input (32-input limit),
+  updated in the graph with a one-hot blend. Concatenating the new key onto the cache fails
+  ANE compilation. At CONTEXT 128 it is only ~10% faster than recomputing the window (the
+  single-token step is matrix-vector bound); at 512 linked evaluation saves ~20% by keeping
+  the 2 x 30 x 192 x 512 cache off the host.
 - Training works only as far as tested: a hand-written backward for a small MLP in one FP16
   graph, weights passed between two sessions by links. Gradients match autograd (1.5e-8).
 - The 4096-per-axis limit applies to the graph builder only; MIL I/O with W=8400 worked.
