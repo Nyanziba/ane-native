@@ -19,25 +19,32 @@ uv run --script loop_transformer.py   # or yolo.py (needs build/yolo11n.pt), llm
 
 ## Results (median latency)
 
+Core ML is timed through Python `MLModel.predict`; ane-native through the ctypes binding
+(write + evaluate + read), so both carry the same Python overhead. The MobileNetV2 row comes
+from the upstream native benchmark. Run-to-run noise is about +/-10%.
+
 | Workload | torch CPU | torch MPS | Core ML CPU+ANE | ane-native | accuracy |
 |---|---|---|---|---|---|
-| MobileNetV2 (official benchmark) | – | – | 0.732 ms | 0.551 ms | validated by the benchmark |
-| Looped transformer, 12 loops unrolled (d=512, S=128) | 29.7 ms | 18.6 ms | 2.43 ms | 2.29 ms | 1.00000 |
-| Same, one block x12, host round trip | | | | 3.67 ms | 1.00000 |
-| Same, one block x12, linked | | | | 3.33 ms | 1.00000 |
-| YOLO11n 640x640, no NMS | 95.6 ms | 22.9 ms | 2.21 ms | 2.26 ms | 0.99998 |
-| SmolLM2-135M-Instruct, per token | 25.3 ms (KV cache) | 107.7 ms (KV cache) | – | 9.37 ms (full 128 window) | 0.99963 vs HF; greedy answer identical |
+| MobileNetV2 (upstream benchmark) | – | – | 0.732 ms | 0.551 ms | validated by the benchmark |
+| Looped transformer, 12 loops unrolled (d=512, S=128) | 33.1 ms | 18.0 ms | 2.44 ms | 2.12 ms | 1.00000 |
+| Same, one block | 3.22 ms | 2.41 ms | 0.337 ms | 0.305 ms | 1.00000 |
+| One block x12 in C++, host round trip / linked | | | | 3.08 / 3.47 ms | 1.00000 |
+| One block x24 in C++, host round trip / linked | | | | 7.24 / 6.51 ms | |
+| YOLO11n 640x640, no NMS | 101 ms | 22.6 ms | 2.08 ms | 2.00 ms | 0.99998 |
+| SmolLM2-135M-Instruct, per token (48 tokens) | 30.4 ms (KV cache) | 76.7 ms (KV cache) | – | 9.69 ms (full 128 window) | 0.99963 vs HF; greedy answer identical up to EOS |
 | MNIST MLP training step (batch 128, SGD) | 0.58–0.74 ms | 0.95 ms | – | 0.43–0.73 ms | test 96.13% vs 96.47% (FP32) after 2 epochs |
 
 ## Findings
 
-- ane-native is at most ~25% faster than Core ML CPU+ANE (MobileNetV2) and equal on YOLO11n
-  and the unrolled transformer. The upstream "43%" did not reproduce on this macOS build.
-- Looping a weight-shared block costs ~0.1–0.2 ms per call; unrolling is 1.45x faster than
-  looping 12 times. Linked evaluation removes only ~10% of that. Dynamic loop counts (early
-  exit) are possible but not free.
-- An LLM runs without a KV cache by recomputing a fixed window; 135M parameters fit the
-  256 MiB weight limit once the embedding / LM head stay on the CPU. Compile takes ~10 s.
-- Training works: forward, hand-written backward and SGD in one FP16 graph, weights passed
-  between two sessions by links. Gradients match autograd (1.5e-8 max weight difference).
+- Core ML / ane-native: MobileNetV2 1.33x (upstream reports 1.45x on macOS 26.7.1, outside
+  this machine's 26.6.2), the looped transformer 1.10–1.15x, YOLO11n 1.04x.
+- Looping a weight-shared block costs ~0.1–0.2 ms per call; unrolling 12 loops is ~1.45x
+  faster. Linked evaluation shows no reliable gain over the host round trip (within noise).
+- An LLM runs without a KV cache by recomputing a fixed window, so cost grows with the square
+  of the window. 135M parameters fit the 256 MiB weight limit once the embedding / LM head stay
+  on the CPU. Compile takes ~10 s. torch MPS is slow here because of per-token overhead of
+  `generate` on a tiny model, not the GPU itself.
+- Training works only as far as tested: a hand-written backward for a small MLP in one FP16
+  graph, weights passed between two sessions by links. Gradients match autograd (1.5e-8).
 - The 4096-per-axis limit applies to the graph builder only; MIL I/O with W=8400 worked.
+- ane-native reads the text `model.mil` of a compiled `.mlmodelc`, not the `.mlpackage`.

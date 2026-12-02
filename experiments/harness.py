@@ -13,8 +13,9 @@ import coremltools as ct
 import numpy as np
 import torch
 
+import ane_ctypes
+
 EXPERIMENTS = Path(__file__).resolve().parent
-ANE_RUN = EXPERIMENTS / "build" / "ane_run"
 MODELS = EXPERIMENTS / "build" / "models"
 WARMUP_ITERATIONS = 5
 
@@ -56,20 +57,17 @@ def compiled_directory(package):
 
 
 def run_ane_native(package, inputs, output_shapes, iterations):
-    io_directory = package.with_suffix(".io")
-    io_directory.mkdir(exist_ok=True)
-    for key, value in inputs.items():
-        value.astype(np.float32).tofile(io_directory / f"in_{key}.f32")
-    completed = subprocess.run(
-        [str(ANE_RUN), str(compiled_directory(package)), str(io_directory), str(iterations)],
-        capture_output=True, text=True)
-    if completed.returncode != 0:
-        raise RuntimeError(completed.stderr.strip())
-    print(completed.stdout.strip())
-    median_line = next(line for line in completed.stdout.splitlines() if line.startswith("median"))
-    outputs = {key: np.fromfile(io_directory / f"out_{key}.f32", dtype=np.float32).reshape(shape)
-               for key, shape in output_shapes.items()}
-    return Result("ane-native", float(median_line.split()[1]), outputs)
+    """Timed from Python through ctypes, the same way Core ML's predict() is timed."""
+    with ane_ctypes.Session(compiled_directory(package)) as session:
+        def call():
+            for key, value in inputs.items():
+                session.write(key, value)
+            session.evaluate()
+            return {key: session.read(key) for key in output_shapes}
+
+        median, outputs = time_calls(call, iterations)
+    return Result("ane-native", median,
+                  {key: value.reshape(output_shapes[key]) for key, value in outputs.items()})
 
 
 def time_calls(call, iterations):

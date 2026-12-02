@@ -22,6 +22,7 @@ import harness
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 CONTEXT = 128
 NEW_TOKENS = 48
+WARMUP_GENERATIONS = 2
 MASK_VALUE = -1e4  # large negative that stays finite in FP16
 
 
@@ -112,8 +113,8 @@ class Decoder(nn.Module):
         return self.norm(hidden)
 
 
-def generate_with_ane(session, embedding, prompt_ids):
-    """Greedy decoding; returns token ids and the median per-token latency in ms."""
+def generate_with_ane(session, embedding, prompt_ids, end_token=None):
+    """Greedy decoding, stopping at end_token if given; returns ids and median ms per token."""
     tokens = list(prompt_ids)
     latencies = []
     for _ in range(NEW_TOKENS):
@@ -127,19 +128,27 @@ def generate_with_ane(session, embedding, prompt_ids):
         last_hidden = session.read("final")[:, 0, len(tokens) - 1]
         tokens.append(int(np.argmax(embedding @ last_hidden)))
         latencies.append((time.perf_counter() - start) * 1000)
+        if tokens[-1] == end_token:
+            break
     return tokens, float(np.median(latencies))
 
 
-def generate_with_torch(model, prompt_ids, device):
+def generate_with_torch(model, prompt_ids, device, stop_at_end):
+    """Greedy generate with a KV cache. stop_at_end=False forces NEW_TOKENS for timing."""
     model = model.to(device)
     input_ids = torch.tensor([prompt_ids], device=device)
-    model.generate(input_ids, max_new_tokens=4, do_sample=False)  # warm up
+    attention_mask = torch.ones_like(input_ids)
+    length = {} if stop_at_end else {"min_new_tokens": NEW_TOKENS}
+    for _ in range(WARMUP_GENERATIONS):
+        model.generate(input_ids, attention_mask=attention_mask, max_new_tokens=NEW_TOKENS,
+                       do_sample=False, **length)
     start = time.perf_counter()
-    output = model.generate(input_ids, max_new_tokens=NEW_TOKENS, min_new_tokens=NEW_TOKENS,
-                            do_sample=False)
+    output = model.generate(input_ids, attention_mask=attention_mask, max_new_tokens=NEW_TOKENS,
+                            do_sample=False, **length)
     elapsed = (time.perf_counter() - start) * 1000
     model.to("cpu")
-    return output[0].tolist(), elapsed / NEW_TOKENS
+    generated = output.shape[1] - len(prompt_ids)
+    return output[0].tolist(), elapsed / generated
 
 
 def main():
@@ -166,18 +175,19 @@ def main():
         session.evaluate()
         on_ane = session.read("final")[:, 0, :len(prompt_ids)].T
         print(f"ANE decoder vs HF: cosine {harness.cosine(on_ane, reference):.6f}")
-        ane_tokens, ane_ms = generate_with_ane(session, embedding, prompt_ids)
+        end_token = tokenizer.eos_token_id
+        ane_answer, _ = generate_with_ane(session, embedding, prompt_ids, end_token)
+        _, ane_ms = generate_with_ane(session, embedding, prompt_ids)  # fixed length for timing
 
-    torch_tokens, torch_cpu_ms = generate_with_torch(model, prompt_ids, "cpu")
-    _, torch_mps_ms = generate_with_torch(model, prompt_ids, "mps")
-    new_ane = ane_tokens[len(prompt_ids):]
-    new_torch = torch_tokens[len(prompt_ids):len(prompt_ids) + len(new_ane)]
-    matching = next((i for i, (a, b) in enumerate(zip(new_ane, new_torch)) if a != b), len(new_ane))
-    print(f"\nANE  : {tokenizer.decode(new_ane)!r}")
-    print(f"torch: {tokenizer.decode(new_torch)!r}")
-    print(f"greedy tokens identical for the first {matching}/{len(new_ane)}")
-    print(f"per token: ane-native {ane_ms:.2f} ms (full {CONTEXT}-token window, no KV cache), "
-          f"torch CPU {torch_cpu_ms:.2f} ms, torch MPS {torch_mps_ms:.2f} ms (KV cache)")
+    torch_answer, _ = generate_with_torch(model, prompt_ids, "cpu", stop_at_end=True)
+    print(f"\nANE  : {tokenizer.decode(ane_answer[len(prompt_ids):])!r}")
+    print(f"torch: {tokenizer.decode(torch_answer[len(prompt_ids):])!r}")
+    print(f"greedy answers identical up to EOS: {ane_answer == torch_answer}")
+    timings = {device: generate_with_torch(model, prompt_ids, device, stop_at_end=False)[1]
+               for device in ("cpu", "mps")}
+    print(f"per token over {NEW_TOKENS} tokens: ane-native {ane_ms:.2f} ms (full {CONTEXT}-token "
+          f"window, no KV cache), torch CPU {timings['cpu']:.2f} ms, "
+          f"torch MPS {timings['mps']:.2f} ms (KV cache)")
 
 
 if __name__ == "__main__":
