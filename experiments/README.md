@@ -55,12 +55,26 @@ Full 128-token window, no KV cache, per token. "ANE weights" is the compiled wei
 | Qwen2.5-0.5B-Instruct | mini | 683 MB | 11 s | 35.4 ms | 26.3 ms | 20.6 ms | identical |
 | SmolLM2-1.7B-Instruct | mini | 3.0 GB | 86 s | 108.7 ms | 77.7 ms | 133.7 ms | identical |
 
+With a KV cache (`llm_kv.py`, CONTEXT 256, mini). torch MPS is the Hugging Face KV-cache
+generate from the table above.
+
+| Model | host cache | linked cache | torch MPS | answer |
+|---|---|---|---|---|
+| SmolLM2-135M-Instruct (CONTEXT 512) | 9.36 ms | 7.90 ms | 25.35 ms | identical |
+| SmolLM2-360M-Instruct | 15.99 ms | 14.71 ms | 34.1 ms (MacBook) | identical |
+| SmolLM2-1.7B-Instruct | 131.45 ms | 125.75 ms | 77.7 ms | same first 2 lines, then differs (FP16) |
+
 ### Vision-language model (SmolVLM-256M-Instruct, one 512 x 512 view, MacBook)
 
 | Part | torch CPU | torch MPS | Core ML CPU+ANE | ane-native | accuracy |
 |---|---|---|---|---|---|
 | SigLIP encoder + connector (64 image tokens) | 345 ms | 148 ms | 52.8 ms | 53.4 ms | 0.99995 |
 | Language model with KV cache, per token | | | | 7.95 ms | answer identical to HF FP32 |
+
+With image splitting (Hugging Face default, mini): 16 tiles + 1 global view = 17 views,
+1088 image tokens, prompt 1140 tokens, CONTEXT 1280. Encoding all 17 views on the ANE takes
+3.06 s (cosine 0.99993 vs HF); prefill + answer 15.7 s, 15.53 ms per answer token. The answer
+differs from HF FP32 in wording ("there is" vs "we can see") but describes the same scene.
 
 ### Training (time per step)
 
@@ -100,7 +114,9 @@ Full 128-token window, no KV cache, per token. "ANE weights" is the compiled wei
 - The 256 MiB cap is the library's own constant, not the ANE's. Raised to 4 GiB, one
   session held 3.0 GB of weights (SmolLM2-1.7B); compile time grows to 86 s. Beyond 2 GiB
   the staging write also needed chunking (macOS write() rejects counts above INT_MAX).
-  At 1.7B the ANE is slower than MPS per token without a KV cache.
+  At 1.7B the ANE is slower than MPS per token, and a KV cache barely helps
+  (133.7 -> 125.8 ms), so streaming 3 GB of weights per token is the limit, not
+  the attention window.
 - VLM: SmolVLM-256M runs end to end (image encoder session + cached language model) with
   the same answer as Hugging Face FP32. The encoder is as fast on Core ML as on ane-native.
 - Adam runs on the host next to the FP32 master weights; its second moment would underflow
