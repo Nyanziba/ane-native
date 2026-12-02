@@ -4,7 +4,6 @@ All inputs and outputs must be rank-4 [1, C, H, W] tensors (ane-native's planar 
 """
 
 import statistics
-import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,8 +50,8 @@ def compiled_directory(package):
     """Compile .mlpackage to .mlmodelc once; ane-native reads its text model.mil."""
     compiled = package.with_suffix(".mlmodelc")
     if not compiled.exists():
-        subprocess.run(["xcrun", "coremlcompiler", "compile", str(package), str(package.parent)],
-                       check=True, capture_output=True)
+        # Uses the Core ML framework itself, so it works without Xcode's coremlcompiler.
+        ct.utils.compile_model(str(package), str(compiled))
     return compiled
 
 
