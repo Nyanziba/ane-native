@@ -155,11 +155,18 @@ class AneTrainer:
         update below ~1e-3 of its size, which stalls or destabilises deeper models.
     host_master_weights=True: the ANE returns gradients of loss * loss_scale; the host keeps
         FP32 parameters and applies the update (mixed precision). Parameters are written
-        every step.
+        every step. optimizer="adam" (AdamW-style, no weight decay) is available only here:
+        its second moment (gradient squared) underflows in FP16.
     """
 
     def __init__(self, name, model, loss_function, example_inputs, example_targets,
-                 learning_rate, host_master_weights=False, loss_scale=1024.0):
+                 learning_rate, host_master_weights=False, loss_scale=1024.0, optimizer="sgd",
+                 betas=(0.9, 0.999), epsilon=1e-8):
+        if optimizer not in ("sgd", "adam"):
+            raise ValueError(f"unknown optimizer {optimizer!r}")
+        if optimizer == "adam" and not host_master_weights:
+            raise ValueError("adam needs host_master_weights=True (FP16 moments underflow)")
+        self.optimizer, self.betas, self.epsilon = optimizer, betas, epsilon
         self.model = model
         self.learning_rate, self.loss_scale = learning_rate, loss_scale
         self.host_master_weights = host_master_weights
@@ -204,6 +211,8 @@ class AneTrainer:
 
     def load_parameters(self, parameters):
         self.master = [value.numpy().astype(np.float32).copy() for value in parameters]
+        self.first_moments = [np.zeros_like(value) for value in self.master]
+        self.second_moments = [np.zeros_like(value) for value in self.master]
         session, suffix = self.sessions[0]
         for index, value in enumerate(self.master):
             session.write(f"input_{index + 2}{suffix}", value)
@@ -231,16 +240,26 @@ class AneTrainer:
         session, _ = self.sessions[0]
         session.write("input_0", inputs.numpy())
         session.write("input_1", targets.numpy())
-        if self.steps > 0:
+        if self.steps > 0:  # the first step uses the parameters written by load_parameters
             for index, value in enumerate(self.master):
                 session.write(f"input_{index + 2}", value)
         session.evaluate()
-        step_size = self.learning_rate / self.loss_scale
-        for index, value in enumerate(self.master):
-            gradient = session.read(f"output_{index}").reshape(value.shape)
-            value -= step_size * gradient
-        self.latest = self.sessions[0]
         self.steps += 1
+        for index, value in enumerate(self.master):
+            gradient = session.read(f"output_{index}").reshape(value.shape) / self.loss_scale
+            if self.optimizer == "sgd":
+                value -= self.learning_rate * gradient
+                continue
+            beta1, beta2 = self.betas
+            first, second = self.first_moments[index], self.second_moments[index]
+            first *= beta1
+            first += (1 - beta1) * gradient
+            second *= beta2
+            second += (1 - beta2) * gradient * gradient
+            corrected_first = first / (1 - beta1 ** self.steps)
+            corrected_second = second / (1 - beta2 ** self.steps)
+            value -= self.learning_rate * corrected_first / (np.sqrt(corrected_second) + self.epsilon)
+        self.latest = self.sessions[0]
 
     def last_loss(self):
         session, suffix = self.latest
@@ -277,9 +296,11 @@ def train_epochs(trainer, batches, epochs, evaluate, log_every=100):
               f"{evaluate(trainer.parameters())}")
 
 
-def train_epochs_torch(model, loss_function, batches, epochs, learning_rate, evaluate, device):
+def train_epochs_torch(model, loss_function, batches, epochs, learning_rate, evaluate, device,
+                       optimizer="sgd"):
     model = model.to(device)
-    optimizer = torch.optim.SGD(model.parameters(), lr=learning_rate)
+    optimizer_class = {"sgd": torch.optim.SGD, "adam": torch.optim.Adam}[optimizer]
+    optimizer = optimizer_class(model.parameters(), lr=learning_rate)
     for epoch in range(epochs):
         count = 0
         start = time.perf_counter()
@@ -293,5 +314,6 @@ def train_epochs_torch(model, loss_function, batches, epochs, learning_rate, eva
             torch.mps.synchronize()
         milliseconds = (time.perf_counter() - start) * 1000 / count
         state = {key: value.detach().cpu() for key, value in model.state_dict().items()}
-        print(f"torch {device} epoch {epoch + 1}: {milliseconds:.3f} ms/step, {evaluate(state)}")
+        print(f"torch {device} {optimizer.__class__.__name__} epoch {epoch + 1}: "
+              f"{milliseconds:.3f} ms/step, {evaluate(state)}")
     model.to("cpu")

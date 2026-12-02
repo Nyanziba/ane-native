@@ -21,7 +21,7 @@ from ane_train import AneLayerNorm
 TEXT_URL = ("https://raw.githubusercontent.com/karpathy/char-rnn/"
             "6f9487a6fe5b420b7ca9afb0d7c078e37c1d1b4e/data/tinyshakespeare/input.txt")
 DIMENSION, HEADS, LAYERS, SEQUENCE = 128, 4, 2, 64
-BATCH, LEARNING_RATE, STEPS = 16, 0.3, 3000
+BATCH, LEARNING_RATE, ADAM_LEARNING_RATE, STEPS = 16, 0.3, 3e-3, 3000
 MASK_VALUE = -1e4  # finite in FP16
 
 
@@ -130,11 +130,14 @@ def main():
     print(f"vocabulary {vocabulary}, parameters {sum(p.numel() for p in model.parameters())}, "
           f"initial {evaluate(model.state_dict())}")
     example_tokens, example_targets = next(windows(train_data, vocabulary, 1, seed=0))
-    for host_master_weights in (False, True):
-        label = "FP32 master weights on the host" if host_master_weights else "all FP16 on ANE"
+    runs = (("all FP16 on ANE, SGD", False, "sgd", LEARNING_RATE),
+            ("FP32 master weights on the host, SGD", True, "sgd", LEARNING_RATE),
+            ("FP32 master weights on the host, Adam", True, "adam", ADAM_LEARNING_RATE))
+    for label, host_master_weights, optimizer, learning_rate in runs:
         print(f"--- ANE, {label}")
         trainer = ane_train.AneTrainer("char_gpt_step", model, cross_entropy, example_tokens,
-                                       example_targets, LEARNING_RATE, host_master_weights)
+                                       example_targets, learning_rate, host_master_weights,
+                                       optimizer=optimizer)
         try:
             ane_train.train_epochs(trainer, lambda: windows(train_data, vocabulary, STEPS, seed=1),
                                    1, evaluate, log_every=500)
@@ -142,11 +145,11 @@ def main():
         finally:
             trainer.close()
     for device in ("cpu", "mps"):
-        torch.manual_seed(0)
-        ane_train.train_epochs_torch(CharacterGpt(vocabulary), cross_entropy,
-                                     lambda: windows(train_data, vocabulary, STEPS, seed=1), 1,
-                                     LEARNING_RATE, evaluate, device)
-
+        for optimizer, learning_rate in (("sgd", LEARNING_RATE), ("adam", ADAM_LEARNING_RATE)):
+            torch.manual_seed(0)
+            ane_train.train_epochs_torch(CharacterGpt(vocabulary), cross_entropy,
+                                         lambda: windows(train_data, vocabulary, STEPS, seed=1),
+                                         1, learning_rate, evaluate, device, optimizer)
 
 if __name__ == "__main__":
     main()
