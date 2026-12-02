@@ -4,7 +4,8 @@ The backward pass comes from autograd: torch.func traces forward + gradients, ma
 them as aten ops, and core ATen decompositions lower the backward ops to plain ones. The one
 ops that do not fit are convolutions: Core ML cannot convert convolution_backward, and the ANE
 rejects conv / conv_transpose with non-constant weights. AneConv2d therefore writes both the
-forward and the backward by hand from slices, matrix products, cat and pad.
+forward and the backward by hand from slices, matrix products, cat and pad. Core ML's
+layer_norm also needs a constant gamma, so AneLayerNorm spells it out with mean and rsqrt.
 
 Every port is planar [1, 1, rows, last_dimension] for ane-native; the graph reshapes inside.
 Two sessions (A and B) ping-pong the parameters with linked evaluation, so only the batch is
@@ -115,6 +116,15 @@ class AneConv2d(nn.Conv2d):
                                   self.padding[0])
 
 
+class AneLayerNorm(nn.LayerNorm):
+    """Drop-in nn.LayerNorm over the last axis; Core ML's layer_norm needs a constant gamma."""
+
+    def forward(self, inputs):
+        centered = inputs - inputs.mean(-1, keepdim=True)
+        variance = (centered * centered).mean(-1, keepdim=True)
+        return centered * torch.rsqrt(variance + self.eps) * self.weight + self.bias
+
+
 def planar_shape(shape):
     shape = tuple(shape) or (1,)
     last = shape[-1]
@@ -126,11 +136,11 @@ class _PlanarStep(nn.Module):
 
     def __init__(self, graph, input_shapes, output_shapes):
         super().__init__()
-        self.graph, self.input_shapes, self.output_shapes = graph, input_shapes, output_shapes
+        self.step_graph, self.input_shapes, self.output_shapes = graph, input_shapes, output_shapes
 
     def forward(self, *planar_inputs):
         inputs = [value.reshape(shape) for value, shape in zip(planar_inputs, self.input_shapes)]
-        outputs = self.graph(*inputs)
+        outputs = self.step_graph(*inputs)
         return tuple(value.reshape(planar_shape(shape))
                      for value, shape in zip(outputs, self.output_shapes))
 
@@ -139,11 +149,20 @@ class AneTrainer:
     """SGD on the ANE. loss_function(model, inputs, targets) -> loss of shape [1, 1].
 
     The loss must stay rank 2 (sum with keepdim=True): the ANE rejects rank-0 tensors.
+
+    host_master_weights=False: the whole SGD step runs in FP16 on the ANE and two sessions
+        ping-pong the parameters by links. Fast, but an FP16 parameter cannot absorb an
+        update below ~1e-3 of its size, which stalls or destabilises deeper models.
+    host_master_weights=True: the ANE returns gradients of loss * loss_scale; the host keeps
+        FP32 parameters and applies the update (mixed precision). Parameters are written
+        every step.
     """
 
     def __init__(self, name, model, loss_function, example_inputs, example_targets,
-                 learning_rate):
+                 learning_rate, host_master_weights=False, loss_scale=1024.0):
         self.model = model
+        self.learning_rate, self.loss_scale = learning_rate, loss_scale
+        self.host_master_weights = host_master_weights
         self.parameter_names = [key for key, _ in model.named_parameters()]
         parameters = [value.detach() for _, value in model.named_parameters()]
 
@@ -156,6 +175,9 @@ class AneTrainer:
             # vjp with an explicit [1, 1] seed: grad() would seed with a rank-0 fill_like,
             # and the ANE rejects rank-0 tensors.
             loss, pullback = vjp(loss_of, values)
+            if host_master_weights:
+                (gradients,) = pullback(torch.full((1, 1), loss_scale))
+                return tuple(gradients) + (loss,)
             (gradients,) = pullback(torch.ones(1, 1))
             return tuple(value - learning_rate * gradient
                          for value, gradient in zip(values, gradients)) + (loss,)
@@ -169,24 +191,29 @@ class AneTrainer:
                            for index, value in enumerate(examples)}
         count = len(parameters)
         self.sessions = []
-        for suffix in ("", "_b"):
+        suffixes = ("",) if host_master_weights else ("", "_b")
+        mode = "_grad" if host_master_weights else ""
+        for suffix in suffixes:
             package = harness.convert(
-                f"{name}{suffix}", planar,
+                f"{name}{mode}{suffix}", planar,
                 {key + suffix: value for key, value in planar_examples.items()},
                 [f"output_{index}{suffix}" for index in range(count)] + [f"loss{suffix}"])
             self.sessions.append((ane_ctypes.Session(harness.compiled_directory(package)), suffix))
         self.parameter_count = count
-        self.latest = None
         self.load_parameters(parameters)
 
     def load_parameters(self, parameters):
+        self.master = [value.numpy().astype(np.float32).copy() for value in parameters]
         session, suffix = self.sessions[0]
-        for index, value in enumerate(parameters):
-            session.write(f"input_{index + 2}{suffix}", value.numpy())
+        for index, value in enumerate(self.master):
+            session.write(f"input_{index + 2}{suffix}", value)
         self.latest, self.steps = None, 0
 
     def step(self, inputs, targets):
-        """One SGD step; returns nothing (read the loss with last_loss to avoid a sync cost)."""
+        """One SGD step; read the loss with last_loss only when needed (it syncs)."""
+        if self.host_master_weights:
+            self._step_on_host(inputs, targets)
+            return
         session, suffix = self.sessions[self.steps % 2]
         session.write(f"input_0{suffix}", inputs.numpy())
         session.write(f"input_1{suffix}", targets.numpy())
@@ -200,14 +227,32 @@ class AneTrainer:
         self.latest = (session, suffix)
         self.steps += 1
 
+    def _step_on_host(self, inputs, targets):
+        session, _ = self.sessions[0]
+        session.write("input_0", inputs.numpy())
+        session.write("input_1", targets.numpy())
+        if self.steps > 0:
+            for index, value in enumerate(self.master):
+                session.write(f"input_{index + 2}", value)
+        session.evaluate()
+        step_size = self.learning_rate / self.loss_scale
+        for index, value in enumerate(self.master):
+            gradient = session.read(f"output_{index}").reshape(value.shape)
+            value -= step_size * gradient
+        self.latest = self.sessions[0]
+        self.steps += 1
+
     def last_loss(self):
         session, suffix = self.latest
         return float(session.read(f"loss{suffix}").ravel()[0])
 
     def parameters(self):
         """Trained parameters as a state dict for the original model."""
-        session, suffix = self.latest
         shapes = self.input_shapes[2:]
+        if self.host_master_weights:
+            return {name: torch.from_numpy(value.copy())
+                    for name, value in zip(self.parameter_names, self.master)}
+        session, suffix = self.latest
         return {name: torch.from_numpy(session.read(f"output_{index}{suffix}").reshape(shape))
                 for index, (name, shape) in enumerate(zip(self.parameter_names, shapes))}
 
