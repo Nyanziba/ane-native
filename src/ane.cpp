@@ -220,8 +220,10 @@ void file(const std::filesystem::path &p, const void *bytes, size_t n) {
     int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     require(fd >= 0, ANE_STAGE, "cannot create staging file");
     auto b = static_cast<const char *>(bytes);
+    // macOS write() rejects counts above INT_MAX with EINVAL; write in bounded chunks.
+    constexpr size_t max_chunk = size_t(1) << 30;
     while (n) {
-        ssize_t k = write(fd, b, n);
+        ssize_t k = write(fd, b, n < max_chunk ? n : max_chunk);
         if (k < 0 && errno == EINTR)
             continue;
         if (k <= 0) {

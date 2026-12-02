@@ -45,7 +45,24 @@ MobileNetV2 row comes from the upstream native benchmark. Run-to-run noise is ab
 | Same, CONTEXT 512: host / linked cache | MacBook | | | | 15.15 / 11.95 ms | same |
 | | mini | | | | 9.18 / 7.89 ms | same |
 
-### Training (SGD, time per step)
+### Larger models in one session (library cap raised with ANE_MAX_BYTES)
+
+Full 128-token window, no KV cache, per token. "ANE weights" is the compiled weight.bin.
+
+| Model | machine | ANE weights | compile | torch CPU | torch MPS | ane-native | answer |
+|---|---|---|---|---|---|---|---|
+| SmolLM2-360M-Instruct | MacBook | 601 MB | 39 s | 39.3 ms | 34.1 ms | 14.6 ms | identical to torch up to EOS |
+| Qwen2.5-0.5B-Instruct | mini | 683 MB | 11 s | 35.4 ms | 26.3 ms | 20.6 ms | identical |
+| SmolLM2-1.7B-Instruct | mini | 3.0 GB | 86 s | 108.7 ms | 77.7 ms | 133.7 ms | identical |
+
+### Vision-language model (SmolVLM-256M-Instruct, one 512 x 512 view, MacBook)
+
+| Part | torch CPU | torch MPS | Core ML CPU+ANE | ane-native | accuracy |
+|---|---|---|---|---|---|
+| SigLIP encoder + connector (64 image tokens) | 345 ms | 148 ms | 52.8 ms | 53.4 ms | 0.99995 |
+| Language model with KV cache, per token | | | | 7.95 ms | answer identical to HF FP32 |
+
+### Training (time per step)
 
 | Workload | machine | torch CPU | torch MPS | ane-native | result |
 |---|---|---|---|---|---|
@@ -56,6 +73,7 @@ MobileNetV2 row comes from the upstream native benchmark. Run-to-run noise is ab
 | Char GPT (2 layers, d=128, 0.42M params), batch 16 x 64, 3000 steps, all FP16 | MacBook | | | 3.97 ms | **diverges** (validation loss 6.18) |
 | Same, FP32 master weights on the host | MacBook | 18.7 ms | 8.47 ms | 4.95 ms | validation loss 2.008 (torch 1.988 / 2.024) |
 | | mini | 10.2 ms | 6.88 ms | 2.69 ms | same |
+| Same, Adam (lr 3e-3) on FP32 host weights | MacBook | 11.0 ms (Adam) | 11.1 ms (Adam) | 4.31 ms | validation loss 1.731 (torch 1.728 / 1.749) |
 
 ## Findings
 
@@ -79,5 +97,13 @@ MobileNetV2 row comes from the upstream native benchmark. Run-to-run noise is ab
   - Core ML's layer_norm needs a constant gamma: AneLayerNorm spells it out;
   - all-FP16 SGD diverges on the transformer because FP16 parameters cannot absorb small
     updates; FP32 master weights on the host with a loss scale of 1024 fix it at ~25% cost.
+- The 256 MiB cap is the library's own constant, not the ANE's. Raised to 4 GiB, one
+  session held 3.0 GB of weights (SmolLM2-1.7B); compile time grows to 86 s. Beyond 2 GiB
+  the staging write also needed chunking (macOS write() rejects counts above INT_MAX).
+  At 1.7B the ANE is slower than MPS per token without a KV cache.
+- VLM: SmolVLM-256M runs end to end (image encoder session + cached language model) with
+  the same answer as Hugging Face FP32. The encoder is as fast on Core ML as on ane-native.
+- Adam runs on the host next to the FP32 master weights; its second moment would underflow
+  in FP16 on the ANE.
 - The 4096-per-axis limit applies to the graph builder only; MIL I/O with W=8400 worked.
 - ane-native reads the text `model.mil` of a compiled `.mlmodelc`, not the `.mlpackage`.
