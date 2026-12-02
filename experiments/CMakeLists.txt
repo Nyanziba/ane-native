@@ -8,6 +8,9 @@ add_executable(ane_run ane_run.cpp)
 target_link_libraries(ane_run PRIVATE ane::ane_native)
 add_executable(ane_loop ane_loop.cpp)
 target_link_libraries(ane_loop PRIVATE ane::ane_native)
+# Power per SoC component from the private IOReport library (no root needed).
+add_executable(ane_power ane_power.c)
+target_link_libraries(ane_power PRIVATE "-framework CoreFoundation" IOReport)
 # Shared build of the same source for the Python ctypes binding (ane_ctypes.py).
 add_library(ane_native_shared SHARED ${CMAKE_CURRENT_SOURCE_DIR}/../src/ane.cpp)
 target_include_directories(ane_native_shared PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
